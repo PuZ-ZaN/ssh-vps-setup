@@ -1,0 +1,12 @@
+# Ключи и всё, что рядом с ними, — никогда в репозиторий
+id_*
+*.pem
+*.ppk
+known_hosts*
+config
+config.bak-*
+
+# Служебное
+*.log
+.DS_Store
+Thumbs.db
