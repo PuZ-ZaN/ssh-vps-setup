@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Готовит новый VPS: отдельный sudo-пользователь, беспарольный вход по ключу,
     hardening sshd (смена порта, запрет root и паролей) и установка AmneziaWG.
@@ -18,18 +18,24 @@
          из буфера обмена, после чего тоже сверяет хеш;
       5. на сервере создаёт нового пользователя, задаёт ему пароль, добавляет
          в группу sudo и кладёт ключ ИМЕННО в его ~/.ssh/authorized_keys;
-      6. сначала открывает новый SSH-порт рядом со старым и проверяет, что вход
-         новым пользователем по ключу на новом порту работает;
+      6. удаляет все файлы из /etc/ssh/sshd_config.d/ и записывает параметры
+         прямо в /etc/ssh/sshd_config и /etc/ssh/sshd_config.ucf-dist:
+         новый порт, PermitRootLogin no, PasswordAuthentication no,
+         PubkeyAuthentication yes, UsePAM yes. Сначала порт открывается рядом
+         со старым и проверяется вход, затем старый порт закрывается —
+         в итоге sshd слушает ТОЛЬКО новый порт;
       7. открывает ВТОРУЮ (резервную) SSH-сессию — она переживает перезапуск
          sshd, и через неё можно мгновенно откатиться, если новый конфиг плохой;
-      8. включает hardening: PermitRootLogin no, PasswordAuthentication no,
-         PubkeyAuthentication yes, UsePAM yes, новый порт, а строки
-         PasswordAuthentication/PermitRootLogin ищутся и правятся ВО ВСЕХ
-         конфигах /etc/ssh/sshd*; файл 50-cloud-init.conf удаляется;
-      9. проверяет вход новым пользователем на новом порту и только потом
+      8. проверяет вход новым пользователем на новом порту и только потом
          подтверждает успех (иначе резервная сессия откатит sshd-конфиг);
-     10. запускает установщик AmneziaWG от имени нового пользователя через sudo;
-     11. прописывает блок Host в ~/.ssh/config и печатает итог.
+      9. запускает установщик AmneziaWG от имени нового пользователя через sudo;
+     10. прописывает блок Host в ~/.ssh/config и печатает итог.
+
+    Скрипт можно запускать повторно: перед работой он опрашивает сервер и
+    проверяет, что уже сделано (пользователь, sudo, ключ, порты и hardening,
+    установлен и запущен ли AmneziaWG), после чего выполняет только недостающее.
+    Если сервер уже настроен, вход идёт новым пользователем на новом порту
+    через sudo с паролем из аргументов/конфига.
 
     Дополнительно на сервере остаётся сторожевой таймер: если скрипт оборвётся
     между перезапуском sshd и подтверждением успеха, конфиг автоматически
@@ -214,6 +220,8 @@ function Stop-WithError {
     try { Remove-TempRootKey } catch { }
     # И не оставляем расшифрованную копию ключа
     try { Remove-TempAuthKey } catch { }
+    # И не оставляем висящую резервную сессию
+    try { Stop-BackupSession } catch { }
     exit 1
 }
 
@@ -491,12 +499,14 @@ $RemoteTemplate = @'
 # ============================================================================
 #  vps-setup.sh — серверная часть New-VpsSshAccess.ps1
 #
-#  prepare   создать пользователя, положить ключ, открыть новый порт рядом со старым
-#  finalize  включить hardening и оставить только новый порт
-#  rollback  вернуть sshd-конфиг из снимка pre-finalize
-#  watchdog  аварийный откат через N секунд, если нет отметки успеха
-#  confirm   отметить успех и убрать ключ из /root
-#  status    показать состояние
+#  Подкоманды:
+#    survey       показать, что уже сделано (ничего не меняет)
+#    ensure-user  создать/донастроить пользователя, sudo и ключ
+#    bridge       sshd слушает старый И новый порт (переходное состояние)
+#    final        sshd слушает ТОЛЬКО новый порт + hardening
+#    rollback     вернуть конфиг sshd из снимка
+#    watchdog     аварийный откат через N секунд без подтверждения
+#    confirm      отметить успех и убрать ключ из root
 # ============================================================================
 set -uo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
@@ -509,11 +519,12 @@ PUBKEY='@@PUBKEY@@'
 STATE_DIR='/root/.vps-setup'
 LOG_FILE='/var/log/vps-setup.log'
 SSHD_MAIN='/etc/ssh/sshd_config'
+SSHD_UCF='/etc/ssh/sshd_config.ucf-dist'
 SSHD_DIR='/etc/ssh/sshd_config.d'
-DROPIN="${SSHD_DIR}/00-vps-hardening.conf"
 SOCKET_DROPIN='/etc/systemd/system/ssh.socket.d/10-vps-port.conf'
 OK_FILE="/home/${NEW_USER}/.vps-setup.ok"
-SSH_KEYS="Port PermitRootLogin PasswordAuthentication PubkeyAuthentication UsePAM KbdInteractiveAuthentication ChallengeResponseAuthentication"
+BEGIN_MARK='# ==== VpsSshAccess BEGIN ===='
+END_MARK='# ==== VpsSshAccess END ===='
 
 mkdir -p "$STATE_DIR" 2>/dev/null || true
 chmod 700 "$STATE_DIR" 2>/dev/null || true
@@ -523,10 +534,12 @@ log()  { local m; m="$(date '+%F %T') $*"; printf '%s\n' "$m" >>"$LOG_FILE" 2>/d
 ok()   { log "  OK    $*"; }
 warn() { log "  !!!   $*"; }
 die()  { log "  ОШИБКА: $*"; exit 1; }
-
 have() { command -v "$1" >/dev/null 2>&1; }
-
 need_root() { [ "$(id -u)" -eq 0 ] || die "нужен root"; }
+
+# ---------------------------------------------------------------------------
+# systemd / порты
+# ---------------------------------------------------------------------------
 
 service_unit() {
   local units=""
@@ -547,7 +560,6 @@ port_listening() {
   if have ss; then out=$(ss -ltn 2>/dev/null)
   elif have netstat; then out=$(netstat -ltn 2>/dev/null)
   fi
-  # Границы важны: ":22" не должен совпадать с ":2222"
   [[ "$out" =~ [:.]${p}([^0-9]|$) ]]
 }
 
@@ -578,11 +590,16 @@ restart_sshd() {
   return 0
 }
 
+# ---------------------------------------------------------------------------
+# Снимки и конфиг sshd
+# ---------------------------------------------------------------------------
+
 snapshot() {
   local d="$1"
   rm -rf "$d"
   mkdir -p "$d/sshd.d" "$d/systemd" || return 1
   [ -f "$SSHD_MAIN" ] && cp -a "$SSHD_MAIN" "$d/sshd_config"
+  [ -f "$SSHD_UCF" ] && cp -a "$SSHD_UCF" "$d/sshd_config.ucf-dist"
   if [ -d "$SSHD_DIR" ]; then cp -a "$SSHD_DIR/." "$d/sshd.d/" 2>/dev/null || true; fi
   if [ -d /etc/systemd/system/ssh.socket.d ]; then
     cp -a /etc/systemd/system/ssh.socket.d/. "$d/systemd/" 2>/dev/null || true
@@ -593,8 +610,9 @@ snapshot() {
 restore_snapshot() {
   local d="$1"
   [ -d "$d" ] || { warn "снимок $d не найден"; return 1; }
-  rm -f "$DROPIN" "$SOCKET_DROPIN" 2>/dev/null || true
+  rm -f "$SOCKET_DROPIN" 2>/dev/null || true
   if [ -f "$d/sshd_config" ]; then cp -a "$d/sshd_config" "$SSHD_MAIN" 2>/dev/null || true; fi
+  if [ -f "$d/sshd_config.ucf-dist" ]; then cp -a "$d/sshd_config.ucf-dist" "$SSHD_UCF" 2>/dev/null || true; fi
   mkdir -p "$SSHD_DIR"
   if [ -d "$d/sshd.d" ]; then
     find "$SSHD_DIR" -mindepth 1 -maxdepth 1 -type f -delete 2>/dev/null || true
@@ -627,44 +645,25 @@ sshd_strip() {
   rm -f "${f}.vpstmp"
 }
 
-# Include каталога drop-in должен стоять в начале sshd_config
-ensure_include() {
-  [ -f "$SSHD_MAIN" ] || return 0
-  if grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' "$SSHD_MAIN"; then
-    return 0
-  fi
-  { echo "Include /etc/ssh/sshd_config.d/*.conf"; cat "$SSHD_MAIN"; } > "${SSHD_MAIN}.vpstmp" \
-    && cat "${SSHD_MAIN}.vpstmp" > "$SSHD_MAIN"
-  rm -f "${SSHD_MAIN}.vpstmp"
-  ok "в sshd_config добавлен Include /etc/ssh/sshd_config.d/*.conf"
+# Убрать наш прошлый блок (чтобы повторный запуск не плодил копии)
+remove_our_block() {
+  local f="$1"
+  [ -f "$f" ] || return 0
+  awk -v b="$BEGIN_MARK" -v e="$END_MARK" '
+    $0 == b { skip = 1; next }
+    $0 == e { skip = 0; next }
+    !skip' "$f" > "${f}.vpstmp" && cat "${f}.vpstmp" > "$f"
+  rm -f "${f}.vpstmp"
 }
 
-write_port_dropin() {
-  mkdir -p "$SSHD_DIR"
-  {
-    echo "# Создано New-VpsSshAccess.ps1: $(date '+%F %T')"
-    echo "# Имя 00-* читается sshd раньше остальных drop-in, поэтому побеждает."
-    local p
-    for p in "$@"; do echo "Port $p"; done
-  } > "$DROPIN"
+prepend_block() {
+  local f="$1" tmp="${f}.vpstmp"
+  mkdir -p "$(dirname "$f")" 2>/dev/null || true
+  [ -f "$f" ] || : > "$f"
+  { cat; cat "$f"; } > "$tmp" && cat "$tmp" > "$f"
+  rm -f "$tmp"
 }
 
-write_hardening_dropin() {
-  mkdir -p "$SSHD_DIR"
-  {
-    echo "# Создано New-VpsSshAccess.ps1: $(date '+%F %T')"
-    echo "# Читается первым (00-*), поэтому перекрывает 50-cloud-init.conf и прочие."
-    echo "Port ${SSH_PORT}"
-    echo "PermitRootLogin no"
-    echo "PubkeyAuthentication yes"
-    echo "PasswordAuthentication no"
-    echo "KbdInteractiveAuthentication no"
-    echo "ChallengeResponseAuthentication no"
-    echo "UsePAM yes"
-  } > "$DROPIN"
-}
-
-# На Ubuntu 22.10+ sshd запускается через ssh.socket: порт задаётся не в sshd_config
 write_socket_dropin() {
   if [ ! -e /lib/systemd/system/ssh.socket ] && [ ! -e /usr/lib/systemd/system/ssh.socket ] \
      && ! socket_activated; then
@@ -680,6 +679,66 @@ write_socket_dropin() {
   if have systemctl; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
 }
 
+# Полный набор параметров — только в основной конфиг и ucf-dist
+apply_final_config() {
+  local f="$1"
+  remove_our_block "$f"
+  sshd_strip "$f" Port PermitRootLogin PasswordAuthentication PubkeyAuthentication UsePAM \
+    KbdInteractiveAuthentication ChallengeResponseAuthentication
+  {
+    echo "$BEGIN_MARK"
+    echo "# Создано New-VpsSshAccess.ps1: $(date '+%F %T')"
+    echo "Port ${SSH_PORT}"
+    echo "PermitRootLogin no"
+    echo "PasswordAuthentication no"
+    echo "PubkeyAuthentication yes"
+    echo "UsePAM yes"
+    echo "KbdInteractiveAuthentication no"
+    echo "ChallengeResponseAuthentication no"
+    echo "$END_MARK"
+  } | prepend_block "$f"
+}
+
+# Переходное состояние: оба порта, остальные параметры не трогаем
+apply_bridge_config() {
+  local f="$1"
+  remove_our_block "$f"
+  sshd_strip "$f" Port
+  {
+    echo "$BEGIN_MARK"
+    echo "# Создано New-VpsSshAccess.ps1: $(date '+%F %T')"
+    if [ "$OLD_PORT" = "$SSH_PORT" ]; then
+      echo "Port ${SSH_PORT}"
+    else
+      echo "Port ${OLD_PORT}"
+      echo "Port ${SSH_PORT}"
+    fi
+    echo "$END_MARK"
+  } | prepend_block "$f"
+}
+
+clear_dropins() {
+  if [ -d "$SSHD_DIR" ]; then
+    find "$SSHD_DIR" -mindepth 1 -maxdepth 1 -type f -delete 2>/dev/null || true
+  fi
+}
+
+count_dropins() {
+  local n=0
+  if [ -d "$SSHD_DIR" ]; then
+    n=$(find "$SSHD_DIR" -mindepth 1 -maxdepth 1 -type f 2>/dev/null | wc -l)
+  fi
+  printf '%s\n' "$n"
+}
+
+sshd_ports() {
+  sshd -T 2>/dev/null | awk 'tolower($1) == "port" { print $2 }' | sort -n | tr '\n' ' ' | sed 's/ *$//'
+}
+
+sshd_value() {
+  sshd -T 2>/dev/null | awk -v k="$1" 'tolower($1) == k { print $2; exit }'
+}
+
 sshd_test() {
   have sshd || die "на сервере не найден sshd"
   mkdir -p /run/sshd 2>/dev/null || true
@@ -691,9 +750,10 @@ sshd_test() {
       i=$((i + 1)); continue
     fi
     bad=$(sed -n 's/.*[Bb]ad configuration option: *\([A-Za-z0-9]*\).*/\1/p' <<< "$out" | head -1)
-    if [ -n "$bad" ] && grep -qiE "^[[:space:]]*${bad}[[:space:]]" "$DROPIN" 2>/dev/null; then
-      warn "sshd не знает опцию $bad — убираю её из $DROPIN"
-      sed -i "/^[[:space:]]*${bad}[[:space:]]/Id" "$DROPIN"
+    if [ -n "$bad" ]; then
+      warn "sshd не знает опцию $bad — убираю её из конфигов"
+      sed -i "/^[[:space:]]*${bad}[[:space:]]/Id" "$SSHD_MAIN" 2>/dev/null || true
+      [ -f "$SSHD_UCF" ] && sed -i "/^[[:space:]]*${bad}[[:space:]]/Id" "$SSHD_UCF" 2>/dev/null || true
       i=$((i + 1)); continue
     fi
     printf '%s\n' "$out" >&2
@@ -702,28 +762,49 @@ sshd_test() {
   return 1
 }
 
-verify_effective() {
-  local out ports v rc=0
-  out=$(sshd -T 2>/dev/null) || return 1
-  ports=$(awk 'tolower($1) == "port" { print $2 }' <<< "$out" | sort -n | tr '\n' ' ')
-  ports="${ports% }"
-  if [ "$ports" != "$SSH_PORT" ]; then
-    warn "эффективные порты sshd: '$ports', а нужен только $SSH_PORT"
-    rc=1
+is_final_state() {
+  [ "$(count_dropins)" -eq 0 ] || return 1
+  [ "$(sshd_ports)" = "$SSH_PORT" ] || return 1
+  [ "$(sshd_value permitrootlogin)" = "no" ] || return 1
+  [ "$(sshd_value passwordauthentication)" = "no" ] || return 1
+  [ "$(sshd_value pubkeyauthentication)" = "yes" ] || return 1
+  [ "$(sshd_value usepam)" = "yes" ] || return 1
+  # Конфиг может быть правильным, а слушать будет не то (socket activation)
+  port_listening "$SSH_PORT" || return 1
+  if [ "$OLD_PORT" != "$SSH_PORT" ] && port_listening "$OLD_PORT"; then return 1; fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Пользователь
+# ---------------------------------------------------------------------------
+
+user_home() { getent passwd "$NEW_USER" 2>/dev/null | cut -d: -f6; }
+
+user_exists() { id -u "$NEW_USER" >/dev/null 2>&1; }
+
+user_sudo_group() {
+  local grp=""
+  if getent group sudo >/dev/null 2>&1; then grp=sudo
+  elif getent group wheel >/dev/null 2>&1; then grp=wheel
   fi
-  v=$(awk 'tolower($1) == "permitrootlogin" { print $2 }' <<< "$out" | head -1)
-  [ "$v" = "no" ] || { warn "PermitRootLogin = '$v'"; rc=1; }
-  v=$(awk 'tolower($1) == "passwordauthentication" { print $2 }' <<< "$out" | head -1)
-  [ "$v" = "no" ] || { warn "PasswordAuthentication = '$v'"; rc=1; }
-  v=$(awk 'tolower($1) == "pubkeyauthentication" { print $2 }' <<< "$out" | head -1)
-  [ "$v" = "yes" ] || { warn "PubkeyAuthentication = '$v'"; rc=1; }
-  v=$(awk 'tolower($1) == "usepam" { print $2 }' <<< "$out" | head -1)
-  [ "$v" = "yes" ] || { warn "UsePAM = '$v'"; rc=1; }
-  return $rc
+  printf '%s\n' "$grp"
+}
+
+user_in_group() {
+  local grp="$1"
+  [ -n "$grp" ] && [[ " $(id -nG "$NEW_USER" 2>/dev/null) " == *" $grp "* ]]
+}
+
+user_has_key() {
+  local home f
+  home=$(user_home)
+  f="$home/.ssh/authorized_keys"
+  [ -n "$home" ] && [ -f "$f" ] && grep -qxF "$PUBKEY" "$f" 2>/dev/null
 }
 
 ensure_user() {
-  if id -u "$NEW_USER" >/dev/null 2>&1; then
+  if user_exists; then
     ok "пользователь $NEW_USER уже существует"
     usermod -s /bin/bash "$NEW_USER" 2>/dev/null || true
   else
@@ -731,16 +812,14 @@ ensure_user() {
     ok "создан пользователь $NEW_USER"
   fi
 
-  local grp=""
-  if getent group sudo >/dev/null 2>&1; then grp=sudo
-  elif getent group wheel >/dev/null 2>&1; then grp=wheel
-  else die "на сервере нет ни группы sudo, ни wheel"
-  fi
+  local grp
+  grp=$(user_sudo_group)
+  [ -n "$grp" ] || die "на сервере нет ни группы sudo, ни wheel"
 
   if ! have sudo; then
     if have apt-get; then
       log "  sudo не установлен — ставлю"
-      DEBIAN_FRONTEND=noninteractive apt-get update -qq </dev/null >/dev/null 2>&1
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq </dev/null || true
       DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo </dev/null >/dev/null 2>&1 \
         || die "не удалось установить sudo"
     else
@@ -748,11 +827,31 @@ ensure_user() {
     fi
   fi
 
-  usermod -aG "$grp" "$NEW_USER" || die "не удалось добавить $NEW_USER в группу $grp"
-  ok "пользователь $NEW_USER добавлен в группу $grp (sudo)"
-  if [[ " $(id -nG "$NEW_USER") " != *" $grp "* ]]; then
-    warn "группа $grp пока не видна в id -nG (применится при следующем входе)"
+  if user_in_group "$grp"; then
+    ok "пользователь уже в группе $grp"
+  else
+    usermod -aG "$grp" "$NEW_USER" || die "не удалось добавить $NEW_USER в группу $grp"
+    ok "пользователь добавлен в группу $grp (sudo)"
   fi
+}
+
+install_key() {
+  local home
+  home=$(user_home)
+  [ -n "$home" ] || die "пользователь $NEW_USER не найден"
+  [ -d "$home" ] || die "нет домашнего каталога $home"
+  install -d -m 700 -o "$NEW_USER" "$home/.ssh" || die "не удалось создать $home/.ssh"
+  touch "$home/.ssh/authorized_keys"
+  chown "$NEW_USER" "$home/.ssh" "$home/.ssh/authorized_keys" 2>/dev/null || true
+  chmod 700 "$home/.ssh"
+  chmod 600 "$home/.ssh/authorized_keys"
+  if grep -qxF "$PUBKEY" "$home/.ssh/authorized_keys" 2>/dev/null; then
+    ok "ключ уже лежит в authorized_keys пользователя $NEW_USER"
+  else
+    printf '%s\n' "$PUBKEY" >> "$home/.ssh/authorized_keys" || die "не удалось записать ключ"
+    ok "ключ записан в ~$NEW_USER/.ssh/authorized_keys"
+  fi
+  if have restorecon; then restorecon -R "$home/.ssh" >/dev/null 2>&1 || true; fi
 }
 
 set_password() {
@@ -762,7 +861,6 @@ set_password() {
     return 0
   fi
   IFS= read -r pw || true
-  # PowerShell может добавить BOM и CRLF — снимаем, иначе пароль станет «\xEF\xBB\xBFpass\r»
   pw="${pw#$'\xEF\xBB\xBF'}"
   pw="${pw%$'\r'}"
   if [ -z "${pw:-}" ]; then
@@ -776,27 +874,10 @@ set_password() {
   have chage && chage -d "$(date '+%Y-%m-%d')" "$NEW_USER" >/dev/null 2>&1 || true
 }
 
-install_key() {
-  local home=""
-  home=$(getent passwd "$NEW_USER" | cut -d: -f6)
-  [ -n "$home" ] || die "пользователь $NEW_USER не найден"
-  [ -d "$home" ] || die "нет домашнего каталога $home"
-  install -d -m 700 -o "$NEW_USER" "$home/.ssh" || die "не удалось создать $home/.ssh"
-  touch "$home/.ssh/authorized_keys"
-  # Группу не требуем: у пользователя может не быть одноимённой группы
-  chown "$NEW_USER" "$home/.ssh" "$home/.ssh/authorized_keys" 2>/dev/null || true
-  chmod 700 "$home/.ssh"
-  chmod 600 "$home/.ssh/authorized_keys"
-  if ! grep -qxF "$PUBKEY" "$home/.ssh/authorized_keys" 2>/dev/null; then
-    printf '%s\n' "$PUBKEY" >> "$home/.ssh/authorized_keys" || die "не удалось записать ключ"
-  fi
-  if have restorecon; then restorecon -R "$home/.ssh" >/dev/null 2>&1 || true; fi
-}
-
 cleanup_root_key() {
   local f='/root/.ssh/authorized_keys'
   [ -f "$f" ] || return 0
-  grep -qxF "$PUBKEY" "$f" 2>/dev/null || { ok "в root authorized_keys нашего ключа нет"; return 0; }
+  grep -qxF "$PUBKEY" "$f" 2>/dev/null || return 0
   grep -vxF "$PUBKEY" "$f" > "${f}.vpstmp" 2>/dev/null
   if [ -s "${f}.vpstmp" ]; then cat "${f}.vpstmp" > "$f"; else : > "$f"; fi
   rm -f "${f}.vpstmp"
@@ -804,20 +885,23 @@ cleanup_root_key() {
   ok "ключ убран из /root/.ssh/authorized_keys"
 }
 
-open_firewall() {
-  local p="$1" st=""
-  if have ufw; then
-    st=$(ufw status 2>/dev/null)
-    if grep -qi '^Status: active' <<< "$st"; then
-      ufw allow "$p"/tcp >/dev/null 2>&1 && ok "ufw: открыт $p/tcp" || warn "ufw: не удалось открыть $p/tcp"
-    fi
-  fi
-  if have firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
-    firewall-cmd --permanent --add-port="$p"/tcp >/dev/null 2>&1 \
-      && firewall-cmd --reload >/dev/null 2>&1 \
-      && ok "firewalld: открыт $p/tcp" || warn "firewalld: не удалось открыть $p/tcp"
-  fi
+# ---------------------------------------------------------------------------
+# AmneziaWG
+# ---------------------------------------------------------------------------
+
+amnezia_installed() {
+  have awg || [ -f /etc/amnezia/amneziawg/awg0.conf ] || [ -d /root/awg ]
 }
+
+amnezia_running() {
+  ip link show awg0 >/dev/null 2>&1 && return 0
+  if have systemctl && systemctl is-active --quiet 'awg-quick@awg0' 2>/dev/null; then return 0; fi
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Сторожевой таймер
+# ---------------------------------------------------------------------------
 
 start_watchdog() {
   local t="${1:-180}"
@@ -830,7 +914,6 @@ start_watchdog() {
   ok "сторожевой таймер запущен: откат через $t c без подтверждения"
 }
 
-# Гасим таймер, когда он больше не нужен (но НЕ из самого watchdog — он убьёт себя)
 kill_watchdog() { pkill -f 'vps-setup.sh watchdog' >/dev/null 2>&1 || true; }
 
 rollback_config() {
@@ -847,100 +930,118 @@ rollback_config() {
 # Подкоманды
 # ---------------------------------------------------------------------------
 
-cmd_prepare() {
+cmd_survey() {
   need_root
-  log "== prepare: пользователь $NEW_USER, порты $OLD_PORT и $SSH_PORT =="
+  local ex="no" ins="no" key="no" grp
+  grp=$(user_sudo_group)
+  user_exists && ex=yes
+  [ "$ex" = yes ] && user_in_group "$grp" && ins=yes
+  [ "$ex" = yes ] && user_has_key && key=yes
 
-  if [ ! -f "${STATE_DIR}/orig.done" ]; then
-    snapshot "${STATE_DIR}/orig" || die "не удалось снять исходный снимок sshd"
-    : > "${STATE_DIR}/orig.done"
-    ok "исходный sshd-конфиг сохранён"
-  fi
+  local amz_inst=no amz_run=no
+  amnezia_installed && amz_inst=yes
+  amnezia_running && amz_run=yes
 
+  local os_run=no
+  sshd -t >/dev/null 2>&1 && os_run=yes
+
+  printf 'USER_EXISTS=%s\n' "$ex"
+  printf 'USER_IN_SUDO=%s\n' "$ins"
+  printf 'USER_HAS_KEY=%s\n' "$key"
+  printf 'DROPINS=%s\n' "$(count_dropins)"
+  printf 'PORTS=%s\n' "$(sshd_ports)"
+  printf 'PERMITROOTLOGIN=%s\n' "$(sshd_value permitrootlogin)"
+  printf 'PASSWORDAUTH=%s\n' "$(sshd_value passwordauthentication)"
+  printf 'PUBKEYAUTH=%s\n' "$(sshd_value pubkeyauthentication)"
+  printf 'USEPAM=%s\n' "$(sshd_value usepam)"
+  printf 'SSHD_TEST=%s\n' "$os_run"
+  printf 'AMNEZIA_INSTALLED=%s\n' "$amz_inst"
+  printf 'AMNEZIA_RUNNING=%s\n' "$amz_run"
+  printf 'OLD_PORT=%s\n' "$OLD_PORT"
+  printf 'NEW_PORT=%s\n' "$SSH_PORT"
+}
+
+cmd_ensure_user() {
+  need_root
+  log "== ensure-user: $NEW_USER =="
   ensure_user
   set_password
   install_key
-  ok "ключ записан в ~${NEW_USER}/.ssh/authorized_keys"
+  printf 'VPS_USER_OK\n'
+}
 
-  # Если порт уже слушает кто-то посторонний, sshd не сможет занять его.
-  # Но на повторном запуске это может быть наш же sshd — тогда drop-in уже есть.
-  if [ "$SSH_PORT" != "$OLD_PORT" ] && [ ! -f "$DROPIN" ] && port_listening "$SSH_PORT"; then
-    die "порт $SSH_PORT уже кем-то занят — укажи другой -SshPort"
+cmd_bridge() {
+  need_root
+  log "== bridge: открываю порт $SSH_PORT рядом со старым $OLD_PORT =="
+
+  if [ ! -f "$STATE_DIR/orig.done" ]; then
+    snapshot "$STATE_DIR/orig" || die "не удалось снять исходный снимок sshd"
+    : > "$STATE_DIR/orig.done"
+    ok "исходный sshd-конфиг сохранён"
   fi
 
-  sshd_strip "$SSHD_MAIN" Port
-  local f
-  for f in "$SSHD_DIR"/*.conf; do
-    [ -f "$f" ] || continue
-    [ "$f" = "$DROPIN" ] && continue
-    sshd_strip "$f" Port
-  done
-  ensure_include
+  if port_listening "$SSH_PORT" && port_listening "$OLD_PORT"; then
+    ok "оба порта уже слушаются — менять нечего"
+    printf 'VPS_BRIDGE_OK\n'
+    return 0
+  fi
+
+  clear_dropins
+  ok "каталог $SSHD_DIR очищен"
+  apply_bridge_config "$SSHD_MAIN"
+  apply_bridge_config "$SSHD_UCF"
   if [ "$SSH_PORT" != "$OLD_PORT" ]; then
-    write_port_dropin "$OLD_PORT" "$SSH_PORT"
     write_socket_dropin "$OLD_PORT" "$SSH_PORT"
   else
-    write_port_dropin "$SSH_PORT"
     write_socket_dropin "$SSH_PORT"
   fi
 
-  if ! sshd_test; then
-    warn "sshd -t отверг конфиг — возвращаю исходный"
-    restore_snapshot "${STATE_DIR}/orig"
-    die "конфиг отвергнут sshd (см. вывод sshd выше)"
-  fi
+  sshd_test || die "sshd -t отверг конфиг (см. вывод sshd выше)"
 
   if ! restart_sshd; then
     warn "sshd не перезапустился — возвращаю исходный конфиг"
-    restore_snapshot "${STATE_DIR}/orig"
+    restore_snapshot "$STATE_DIR/orig"
     restart_sshd || warn "исходный конфиг тоже не поднялся!"
     die "перезапуск sshd не удался"
   fi
 
   if ! wait_port "$OLD_PORT" 25; then
     warn "порт $OLD_PORT не слушается — откат"
-    restore_snapshot "${STATE_DIR}/orig"
-    restart_sshd
+    restore_snapshot "$STATE_DIR/orig"; restart_sshd
     die "старый порт не поднялся"
   fi
   if ! wait_port "$SSH_PORT" 25; then
     warn "новый порт $SSH_PORT не слушается — откат"
-    restore_snapshot "${STATE_DIR}/orig"
-    restart_sshd
+    restore_snapshot "$STATE_DIR/orig"; restart_sshd
     die "новый порт не поднялся"
   fi
 
-  open_firewall "$SSH_PORT"
-  snapshot "${STATE_DIR}/pre-finalize"
   ok "sshd слушает $OLD_PORT и $SSH_PORT"
-  printf 'VPS_PREPARE_OK\n'
+  printf 'VPS_BRIDGE_OK\n'
 }
 
-cmd_finalize() {
+cmd_final() {
   need_root
-  log "== finalize: hardening, остаётся только порт $SSH_PORT =="
-  [ -f "${STATE_DIR}/pre-finalize/sshd_config" ] || die "нет снимка pre-finalize — сначала prepare"
+  log "== final: только порт $SSH_PORT + hardening =="
+
+  if is_final_state; then
+    ok "hardening уже применён и старый порт не слушается — менять нечего"
+    printf 'VPS_FINAL_OK\n'
+    return 0
+  fi
 
   rm -f "$OK_FILE" 2>/dev/null || true
+  snapshot "$STATE_DIR/pre-finalize" || die "не удалось снять снимок перед final"
 
-  # Ищем и правим строки ВО ВСЕХ конфигах sshd, а не только в основном файле
-  sshd_strip "$SSHD_MAIN" $SSH_KEYS
-  local f
-  for f in "$SSHD_DIR"/*.conf; do
-    [ -f "$f" ] || continue
-    [ "$f" = "$DROPIN" ] && continue
-    sshd_strip "$f" $SSH_KEYS
-  done
-  rm -f "${SSHD_DIR}/50-cloud-init.conf" "${SSHD_DIR}/50-cloud-init.sh"
-  ok "директивы переписаны во всех sshd-конфигах, 50-cloud-init.conf удалён"
-
-  ensure_include
-  write_hardening_dropin
+  clear_dropins
+  ok "каталог $SSHD_DIR очищен"
+  apply_final_config "$SSHD_MAIN"
+  apply_final_config "$SSHD_UCF"
   write_socket_dropin "$SSH_PORT"
 
   if ! sshd_test; then
     warn "sshd -t отверг конфиг — откат"
-    restore_snapshot "${STATE_DIR}/pre-finalize"
+    restore_snapshot "$STATE_DIR/pre-finalize"
     restart_sshd
     die "конфиг отвергнут sshd"
   fi
@@ -950,7 +1051,7 @@ cmd_finalize() {
   if ! restart_sshd; then
     warn "sshd не перезапустился — откат"
     kill_watchdog
-    restore_snapshot "${STATE_DIR}/pre-finalize"
+    restore_snapshot "$STATE_DIR/pre-finalize"
     restart_sshd
     die "перезапуск sshd не удался"
   fi
@@ -962,15 +1063,40 @@ cmd_finalize() {
     die "новый порт не поднялся"
   fi
 
-  if ! verify_effective; then
-    warn "эффективный конфиг не тот, что нужен — откат"
+  if port_listening "$OLD_PORT" && [ "$OLD_PORT" != "$SSH_PORT" ]; then
+    warn "старый порт $OLD_PORT всё ещё слушается — откат"
     kill_watchdog
     rollback_config
-    die "sshd -T показал не то, что нужно"
+    die "старый порт не закрылся"
   fi
 
-  ok "hardening применён, sshd слушает только $SSH_PORT"
-  printf 'VPS_FINALIZE_OK\n'
+  local ports
+  ports=$(sshd_ports)
+  if [ "$ports" != "$SSH_PORT" ]; then
+    warn "sshd -T показывает порты '$ports', а нужен только $SSH_PORT — откат"
+    kill_watchdog
+    rollback_config
+    die "эффективные порты не совпали"
+  fi
+
+  if [ "$(sshd_value permitrootlogin)" != "no" ] \
+     || [ "$(sshd_value passwordauthentication)" != "no" ] \
+     || [ "$(sshd_value pubkeyauthentication)" != "yes" ] \
+     || [ "$(sshd_value usepam)" != "yes" ] \
+     || [ "$(count_dropins)" -ne 0 ]; then
+    warn "эффективные параметры не совпали с нужными — откат"
+    kill_watchdog
+    rollback_config
+    die "hardening не применился"
+  fi
+
+  # Копия для будущего отката, если запускали из /tmp
+  if [ "$0" != '/root/vps-setup.sh' ] && [ -f "$0" ]; then
+    install -m 700 "$0" /root/vps-setup.sh 2>/dev/null || true
+  fi
+
+  ok "sshd слушает только $SSH_PORT, старый порт закрыт"
+  printf 'VPS_FINAL_OK\n'
 }
 
 cmd_rollback() {
@@ -1001,33 +1127,27 @@ cmd_watchdog() {
 cmd_confirm() {
   need_root
   touch "$OK_FILE"
-  chown "$NEW_USER:$NEW_USER" "$OK_FILE" 2>/dev/null || true
+  chown "$NEW_USER" "$OK_FILE" 2>/dev/null || true
   chmod 600 "$OK_FILE" 2>/dev/null || true
   cleanup_root_key
+  # Копия для будущего отката, если запускали из /tmp
+  if [ "$0" != '/root/vps-setup.sh' ] && [ -f "$0" ]; then
+    install -m 700 "$0" /root/vps-setup.sh 2>/dev/null || true
+  fi
   ok "успех подтверждён"
   printf 'VPS_CONFIRM_OK\n'
 }
 
-cmd_status() {
-  need_root
-  log "== status =="
-  local open=""
-  port_listening "$OLD_PORT" && open="$open $OLD_PORT"
-  port_listening "$SSH_PORT" && open="$open $SSH_PORT"
-  log "слушаются порты:$open"
-  sshd -T 2>/dev/null | grep -iE '^(port|permitrootlogin|passwordauthentication|pubkeyauthentication|usepam|kbdinteractiveauthentication) ' | sed 's/^/   /'
-  log "снимки: $(ls -1 "$STATE_DIR" 2>/dev/null | tr '\n' ' ')"
-}
-
 case "${1:-}" in
-  prepare)      cmd_prepare ;;
-  finalize)     cmd_finalize ;;
+  survey)       cmd_survey ;;
+  ensure-user)  cmd_ensure_user ;;
+  bridge)       cmd_bridge ;;
+  final)        cmd_final ;;
   rollback)     cmd_rollback ;;
   watchdog)     cmd_watchdog "${2:-180}" ;;
   confirm)      cmd_confirm ;;
-  status)       cmd_status ;;
   *)
-    echo "usage: $0 prepare|finalize|rollback|watchdog <сек>|confirm|status" >&2
+    echo "usage: $0 survey|ensure-user|bridge|final|rollback|watchdog <сек>|confirm" >&2
     exit 2
     ;;
 esac
@@ -1353,33 +1473,41 @@ if ($keyEncrypted) {
 }
 
 # ---------------------------------------------------------------------------
-# 5. Первичный доступ временным администратором (ключ для root НЕ нужен навсегда)
+# 5. Доступ: уже настроенный сервер, временный администратор или пароль
 # ---------------------------------------------------------------------------
 
-Write-Step "Открываю первичный доступ: $destination"
+Write-Step 'Определяю, как подключиться к серверу'
 
-$rootKeyReady = Test-KeyLogin -Destination $destination -SshPort $Port -KeyFile $authKeyPath
-if ($rootKeyReady) {
-    Write-Ok 'вход по ключу уже работает — пароль не нужен'
-} elseif ($SkipUpload) {
-    Stop-WithError 'вход по ключу не работает, а заливка отключена (-SkipUpload). Добавь ключ в панели хостера или убери -SkipUpload'
-} else {
+$access = $null
+
+# (а) сервер уже настроен: новый пользователь, новый порт, ключ
+if ((Test-TcpPort -Target $IP -TcpPort $SshPort) -and
+    (Test-KeyLogin -Destination $newDestination -SshPort $SshPort -KeyFile $authKeyPath)) {
+    $access = [pscustomobject]@{ Mode = 'managed'; Dest = $newDestination; Port = $SshPort }
+    Write-Ok "сервер уже пускает $NewUser по ключу на порту $SshPort"
+}
+
+# (б) временный администратор на старом порту
+if (-not $access -and (Test-TcpPort -Target $IP -TcpPort $Port) -and
+    (Test-KeyLogin -Destination $destination -SshPort $Port -KeyFile $authKeyPath)) {
+    $access = [pscustomobject]@{ Mode = 'admin'; Dest = $destination; Port = $Port }
+    Write-Ok "вход $User по ключу на порту $Port работает"
+}
+
+# (в) пароль: заливаем ключ временному администратору
+if (-not $access -and (Test-TcpPort -Target $IP -TcpPort $Port)) {
+    if ($SkipUpload) {
+        Stop-WithError 'входа по ключу нет, а заливка ключа отключена (-SkipUpload). Добавь ключ в панели хостера или убери флаг'
+    }
+
     Write-Note 'Сейчас ssh спросит ПАРОЛЬ от сервера — введи его. Скрипт пароль не видит и нигде не сохраняет.'
     Write-Note 'При вводе пароля символы не отображаются — это нормально, печатай вслепую и жми Enter.'
 
-    # Удалённая команда одной строкой:
-    #   mkdir/chmod  - создаём ~/.ssh с правильными правами (иначе sshd молча игнорирует ключи)
-    #   printf >>    - ДОПИСЫВАЕМ ключ (одна > затёрла бы чужие ключи)
-    #   awk          - выкидываем пустые строки и дубликаты
-    #   echo         - маркер успеха, по нему проверяем результат
     $keyUploadTemplate = @'
-mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '\n%s\n' '{0}' >> ~/.ssh/authorized_keys && awk 'NF && !seen[$0]++' ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.new && mv ~/.ssh/authorized_keys.new ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && grep -qxF '{0}' ~/.ssh/authorized_keys && echo SSHSETUP_OK
+mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '{0}' >> ~/.ssh/authorized_keys && awk 'NF && !seen[$0]++' ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.new && mv ~/.ssh/authorized_keys.new ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && grep -qxF '{0}' ~/.ssh/authorized_keys && echo SSHSETUP_OK
 '@
     $keyUploadCommand = ($keyUploadTemplate.Trim()) -f $publicKey
 
-    # PubkeyAuthentication=no: на этом, самом первом подключении ключей на сервере ещё нет.
-    # Отключаем их совсем, чтобы ssh не перебирал имеющиеся ключи (это грозит ошибкой
-    # "Too many authentication failures") и не спрашивал кодовую фразу вместо пароля.
     $sshArgs = @(
         '-p', "$Port",
         '-o', 'PubkeyAuthentication=no',
@@ -1404,30 +1532,58 @@ mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '\n%s\n' '{0}' >> ~/.ssh/authorize
         Write-Host "      - сменился отпечаток хоста (лечится: ssh-keygen -R $hostSpec)." -ForegroundColor Red
         Stop-WithError "ssh завершился с кодом $uploadCode"
     }
-    Write-Ok "публичный ключ добавлен в authorized_keys пользователя $User (это временный доступ)"
+
+    Write-Ok "ключ добавлен в authorized_keys пользователя $User (временный доступ)"
     $script:TempRootKey = $true
-    $rootKeyReady = $true
-}
 
-if (-not $rootKeyReady) { Stop-WithError 'первичный доступ по ключу не подтвердился' }
-
-# Ключ мог записаться, но не приняться (права, битая строка, кодовая фраза).
-# Проверяем сразу — иначе дальше будет каскад «Permission denied» на каждом шаге.
-if (Test-KeyLogin -Destination $destination -SshPort $Port -KeyFile $authKeyPath) {
-    Write-Ok 'вход по ключу подтверждён'
-} else {
-    Write-Note 'ключ на сервере есть, но sshd его не принимает'
-    if ($keyEncrypted) {
-        Stop-WithError 'ключ защищён кодовой фразой, а автонастройке нужен вход без вопросов: пересоздай ключ с -Regenerate -NoPassphrase либо запусти ssh-agent и ssh-add, затем повтори'
+    if (-not (Test-KeyLogin -Destination $destination -SshPort $Port -KeyFile $authKeyPath)) {
+        Write-Note 'ключ записан, но сервер его не принимает'
+        Stop-WithError 'sshd не принял ключ: проверь права ~/.ssh (700) и authorized_keys (600), а также PermitRootLogin/AllowUsers'
     }
-    Stop-WithError 'sshd не принял ключ: проверь права ~/.ssh (700) и authorized_keys (600), а также PermitRootLogin/AllowUsers на сервере'
+    Write-Ok 'вход по ключу подтверждён'
+    $access = [pscustomobject]@{ Mode = 'admin'; Dest = $destination; Port = $Port }
+}
+
+if (-not $access) {
+    Stop-WithError "не удалось войти: ни $NewUser на порту $SshPort, ни $User на порту $Port. Проверь IP, порты и ключ: возможно, сервер уже настроен, но ключ нового пользователя не подходит"
+}
+
+$script:Access = $access
+$script:RemoteScript = '/tmp/vps-setup.sh'
+
+function Invoke-ServerCmd {
+    param([string] $Command, [string] $EnvPrefix = '', [int] $TimeoutSec = 900)
+
+    $base = @(
+        '-p', "$($script:Access.Port)",
+        '-i', $authKeyPath,
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=15',
+        '-o', 'StrictHostKeyChecking=accept-new'
+    )
+    $envPart = if ($EnvPrefix) { "$EnvPrefix " } else { '' }
+
+    if ($script:Access.Mode -eq 'managed') {
+        # sudo -S читает пароль из stdin; tr снимает возможный BOM и CR
+        $wrapped = 'IFS= read -r p; printf ''%s\n'' "$p" | tr -d ''\357\273\277\r'' | sudo -S -p '''' {0}bash {1} {2}' -f $envPart, $script:RemoteScript, $Command
+    } else {
+        $adminPrefix = if ($User -eq 'root') { '' } else { 'sudo -n ' }
+        $wrapped = '{0}{1}bash {2} {3}' -f $adminPrefix, $envPart, $script:RemoteScript, $Command
+    }
+
+    $args = $base + @($script:Access.Dest, $wrapped)
+    $out = @($NewUserPassword | & ssh @args)
+    return [pscustomobject]@{
+        Code  = $LASTEXITCODE
+        Lines = @($out | ForEach-Object { [string] $_ })
+    }
 }
 
 # ---------------------------------------------------------------------------
-# 6. Серверный скрипт: подготовка (пользователь, ключ, новый порт рядом со старым)
+# 6. Служебный скрипт на сервер
 # ---------------------------------------------------------------------------
 
-Write-Step 'Готовлю серверный скрипт и передаю его на сервер'
+Write-Step 'Передаю на сервер служебный скрипт'
 
 $remoteSource = $RemoteTemplate
 $remoteSource = $remoteSource.Replace('@@NEW_USER@@', $NewUser)
@@ -1438,26 +1594,10 @@ $remoteSource = $remoteSource.Replace('@@PUBKEY@@', $publicKey.Replace("'", "'\'
 # Только LF: CRLF в bash-скрипте превращается в лишний \r в конце каждой строки
 $remoteText = ($remoteSource -replace "`r`n", "`n")
 
-# Страховка от случайно затёртой переменной: в тексте обязан быть серверный скрипт,
-# а не, например, команда заливки ключа (имена переменных в PowerShell
-# регистронезависимы, и такое уже случалось).
-if ($remoteText -notmatch 'cmd_prepare' -or $remoteText -notmatch 'VPS_PREPARE_OK') {
+if ($remoteText -notmatch 'cmd_survey' -or $remoteText -notmatch 'cmd_final') {
     Stop-WithError 'внутренняя ошибка: вместо серверного скрипта собран не тот текст'
 }
 
-$remoteDir = if ($User -eq 'root') { '/root' } else { '/tmp' }
-$remoteScript = "$remoteDir/vps-setup.sh"
-$sudoPrefix = if ($User -eq 'root') { '' } else { 'sudo -n ' }
-
-$sshBase = @(
-    '-p', "$Port",
-    '-i', $authKeyPath,
-    '-o', 'BatchMode=yes',
-    '-o', 'ConnectTimeout=15',
-    '-o', 'StrictHostKeyChecking=accept-new'
-)
-
-# Хеши: по ним видно, что на сервер уехал ровно тот же файл
 $trimmedText = $remoteText.TrimEnd("`n")
 $sha = [System.Security.Cryptography.SHA256]::Create()
 try {
@@ -1470,23 +1610,24 @@ try {
     $localMd5Trim = -join ($md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($trimmedText)) | ForEach-Object { $_.ToString('x2') })
 } finally { $md5.Dispose() }
 
-# --- 6.1. что сервер умеет ---------------------------------------------------
-# command -v может не найти инструмент, если PATH урезан, поэтому дополнительно
-# смотрим обычные места, где лежит base64.
-$probeCmd = 'for c in base64 openssl sha256sum md5sum; do command -v "$c" >/dev/null 2>&1 && echo "FOUND:$c"; done; { [ -x /usr/bin/base64 ] || [ -x /bin/base64 ]; } && echo "FOUND:base64"; true'
-$probeRes = Invoke-Capture 'ssh' ($sshBase + @($destination, $probeCmd))
-$probeText = ($probeRes.Lines -join ' ')
+$accessArgs = @(
+    '-p', "$($access.Port)",
+    '-i', $authKeyPath,
+    '-o', 'BatchMode=yes',
+    '-o', 'ConnectTimeout=15',
+    '-o', 'StrictHostKeyChecking=accept-new'
+)
 
+# --- 6.1. что сервер умеет ---------------------------------------------------
+$probeCmd = 'for c in base64 openssl sha256sum md5sum; do command -v "$c" >/dev/null 2>&1 && echo "FOUND:$c"; done; { [ -x /usr/bin/base64 ] || [ -x /bin/base64 ]; } && echo "FOUND:base64"; true'
+$probeRes = Invoke-Capture 'ssh' ($accessArgs + @($access.Dest, $probeCmd))
+$probeText = ($probeRes.Lines -join ' ')
 if ($probeText -notmatch 'FOUND:') {
-    # Пустой ответ — это «не смогли спросить», а не «ничего нет». base64 и
-    # sha256sum есть на любом Debian/Ubuntu/RHEL, поэтому пробуем их.
     Write-Note "не удалось распознать инструменты на сервере (код $($probeRes.Code)) — пробую base64 и sha256sum"
     $probeText = 'FOUND:base64 FOUND:sha256sum'
 }
-
 $decoder = if ($probeText -match 'FOUND:base64') { 'base64' } elseif ($probeText -match 'FOUND:openssl') { 'openssl' } else { 'none' }
 $hasher = if ($probeText -match 'FOUND:sha256sum') { 'sha256sum' } elseif ($probeText -match 'FOUND:md5sum') { 'md5sum' } else { 'none' }
-Write-Info "на сервере: декодер=$decoder, хеш=$hasher"
 if ($hasher -eq 'md5sum') {
     $expectHash = $localMd5
     $expectHashTrim = $localMd5Trim
@@ -1494,67 +1635,58 @@ if ($hasher -eq 'md5sum') {
     $expectHash = $localHash
     $expectHashTrim = $localHashTrim
 }
+Write-Info "на сервере: декодер=$decoder, хеш=$hasher"
 
 $delivered = $false
 
-# --- 6.2. основной путь: файл едет по stdin в base64, без scp -----------------
-# sed/awk для этого не подходят: они не переносят произвольный текст (кавычки,
-# длина, экранирование), а base64 — это чистый ASCII и точное совпадение байт.
+# --- 6.2. основной путь: base64 по stdin -------------------------------------
 if (-not $PasteInNano -and $decoder -ne 'none') {
     $decCmd = if ($decoder -eq 'base64') { 'base64 -d' } else { 'openssl base64 -d' }
     $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remoteText))
     Write-Info "передаю по stdin через $decoder (base64, $($b64.Length) символов)"
 
-    $uploadArgs = $sshBase + @($destination, "tr -d '\357\273\277\r' | $decCmd > $remoteScript && chmod 700 $remoteScript")
-    Write-Cmd "ssh $destination `"tr -d '\357\273\277\r' | $decCmd > $remoteScript`"   (текст скрипта — на stdin в base64)"
+    $uploadArgs = $accessArgs + @($access.Dest, "tr -d '\357\273\277\r' | $decCmd > $script:RemoteScript && chmod 700 $script:RemoteScript")
+    Write-Cmd "ssh $($access.Dest) `"tr -d '\357\273\277\r' | $decCmd > $script:RemoteScript`"   (текст скрипта — на stdin в base64)"
     $b64 | & ssh @uploadArgs
     $uploadCode = $LASTEXITCODE
 
     if ($uploadCode -ne 0) {
         Write-Note "передача по stdin не удалась (код $uploadCode)"
     } else {
-        $remoteHash = Get-RemoteHash -SshBase $sshBase -Destination $destination -Hasher $hasher -Path $remoteScript
-        $syntaxRes = Invoke-Capture 'ssh' ($sshBase + @($destination, "bash -n $remoteScript 2>/dev/null && echo SYNTAX_OK || echo SYNTAX_BAD"))
+        $remoteHash = Get-RemoteHash -SshBase $accessArgs -Destination $access.Dest -Hasher $hasher -Path $script:RemoteScript
+        $syntaxRes = Invoke-Capture 'ssh' ($accessArgs + @($access.Dest, "bash -n $script:RemoteScript 2>/dev/null && echo SYNTAX_OK || echo SYNTAX_BAD"))
         $syntaxOk = (($syntaxRes.Lines -join ' ') -match 'SYNTAX_OK')
 
         if ($hasher -eq 'none') {
             Write-Note 'на сервере нет sha256sum/md5sum — сверяю только синтаксис'
             $delivered = $syntaxOk
-            if ($syntaxOk) { Write-Ok 'файл передан, синтаксис bash в порядке' }
         } elseif ($remoteHash -eq $expectHash) {
             $delivered = $syntaxOk
-            if ($syntaxOk) {
-                Write-Ok 'файл на сервере совпал с оригиналом'
-            } else {
-                Write-Note 'хеш совпал, но bash -n забраковал файл'
-            }
+            if ($syntaxOk) { Write-Ok 'файл на сервере совпал с оригиналом' }
+            else { Write-Note 'хеш совпал, но bash -n забраковал файл' }
         } else {
             Write-Note "хеш не совпал (на сервере $remoteHash, ожидался $expectHash)"
         }
     }
 }
 
-# --- 6.3. запасной путь: nano + вставка из буфера обмена ---------------------
+# --- 6.3. запасной путь: nano + вставка из буфера ----------------------------
 if (-not $delivered) {
-    if (-not $PasteInNano -and $decoder -eq 'none') {
-        Write-Note 'на сервере нет ни base64, ни openssl — остаётся вставка через nano'
-    }
-
-    $nanoProbe = Invoke-Capture 'ssh' ($sshBase + @($destination, 'command -v nano >/dev/null 2>&1 && echo NANO_OK || echo NANO_MISSING'))
+    $nanoProbe = Invoke-Capture 'ssh' ($accessArgs + @($access.Dest, 'command -v nano >/dev/null 2>&1 && echo NANO_OK || echo NANO_MISSING'))
     if ((($nanoProbe.Lines -join ' ')) -notmatch 'NANO_OK') {
         Write-Note 'nano на сервере нет — ставлю (пакет nano-full, при его отсутствии — nano)'
         $installCmd = 'if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get update -qq </dev/null || true; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nano-full </dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nano </dev/null; elif command -v dnf >/dev/null 2>&1; then dnf install -y nano </dev/null; elif command -v yum >/dev/null 2>&1; then yum install -y nano </dev/null; else echo NO_PKG_MANAGER; exit 1; fi'
-        if ($User -eq 'root') { $installRun = $installCmd } else { $installRun = "sudo -n sh -c '$installCmd'" }
-        Write-Cmd "ssh $destination `"apt-get update && apt-get install -y nano-full`"   (или dnf/yum install -y nano)"
-        $installRes = Invoke-Capture 'ssh' ($sshBase + @($destination, $installRun))
-        if ((($installRes.Lines -join ' ')) -match 'NO_PKG_MANAGER' -or $installRes.Code -ne 0) {
-            Stop-WithError 'nano не установлен, и поставить его не удалось (нет apt-get/dnf/yum или нет сети)'
+        if ($access.Mode -eq 'managed') {
+            $installRun = "IFS= read -r p; printf '%s\n' `"`$p`" | tr -d '\357\273\277\r' | sudo -S -p '' sh -c '$installCmd'"
+        } elseif ($User -eq 'root') {
+            $installRun = $installCmd
+        } else {
+            $installRun = "sudo -n sh -c '$installCmd'"
         }
-        $nanoProbe = Invoke-Capture 'ssh' ($sshBase + @($destination, 'command -v nano >/dev/null 2>&1 && echo NANO_OK || echo NANO_MISSING'))
-        if ((($nanoProbe.Lines -join ' ')) -notmatch 'NANO_OK') { Stop-WithError 'nano установить не удалось' }
-        Write-Ok 'nano установлен'
-    } else {
-        Write-Info 'nano на сервере уже есть'
+        $installRes = Invoke-Capture 'ssh' ($accessArgs + @($access.Dest, $installRun))
+        if ((($installRes.Lines -join ' ')) -match 'NO_PKG_MANAGER' -or $installRes.Code -ne 0) {
+            Stop-WithError 'nano не установлен, и поставить его не удалось'
+        }
     }
 
     $localCopy = Join-Path ([System.IO.Path]::GetTempPath()) 'vps-setup-paste.sh'
@@ -1562,19 +1694,15 @@ if (-not $delivered) {
 
     $clipOk = $false
     try { Set-Clipboard -Value $remoteText -ErrorAction Stop; $clipOk = $true } catch { $clipOk = $false }
-    if ($clipOk) {
-        Write-Info 'текст скрипта положен в буфер обмена Windows'
-    } else {
-        Write-Note "буфер обмена недоступен — скопируй текст вручную из файла: $localCopy"
-    }
+    if ($clipOk) { Write-Info 'текст скрипта положен в буфер обмена Windows' }
+    else { Write-Note "буфер обмена недоступен — скопируй текст из файла: $localCopy" }
 
-    # tr убирает CR, который терминал может добавить при вставке; затем сверка хеша
     if ($hasher -eq 'none') {
         $expectedBytes = [System.Text.Encoding]::UTF8.GetByteCount($remoteText)
-        $verifyCmd = 'tr -d ''\r'' < {0} > {0}.lf && mv {0}.lf {0} && chmod 700 {0} && bash -n {0} && wc -c < {0}' -f $remoteScript
+        $verifyCmd = 'tr -d ''\r'' < {0} > {0}.lf && mv {0}.lf {0} && chmod 700 {0} && bash -n {0} && wc -c < {0}' -f $script:RemoteScript
     } else {
         $hashCmd = if ($hasher -eq 'md5sum') { 'md5sum' } else { 'sha256sum' }
-        $verifyCmd = 'tr -d ''\r'' < {0} > {0}.lf && mv {0}.lf {0} && chmod 700 {0} && {1} {0} && printf ''%s'' "$(cat {0})" | {1}' -f $remoteScript, $hashCmd
+        $verifyCmd = 'tr -d ''\r'' < {0} > {0}.lf && mv {0}.lf {0} && chmod 700 {0} && {1} {0} && printf ''%s'' "$(cat {0})" | {1}' -f $script:RemoteScript, $hashCmd
     }
 
     for ($attempt = 1; $attempt -le 3 -and -not $delivered; $attempt++) {
@@ -1582,217 +1710,165 @@ if (-not $delivered) {
         Write-Host ("    --- вставка {0} из 3 ---" -f $attempt) -ForegroundColor Yellow
         if ($clipOk) {
             Write-Info 'В nano вставь буфер обмена: Ctrl+V (Windows Terminal), Ctrl+Shift+V или правая кнопка мыши.'
-            Write-Info 'В самом nano Ctrl+V листает вниз — вставку делает терминал, а не nano.'
         } else {
-            Write-Info "Открой в nano файл $remoteScript и вставь туда текст из: $localCopy"
+            Write-Info "Открой в nano файл $($script:RemoteScript) и вставь текст из: $localCopy"
         }
         Write-Info 'Сохранить: Ctrl+O, затем Enter. Выйти: Ctrl+X.'
-        Write-Info 'После выхода скрипт сам сверит контрольную сумму.'
 
         if (-not $Force) { $null = Read-Host '    Нажми Enter, когда будешь готов вставить' }
-        Write-Cmd "ssh -t $destination `"nano $remoteScript`""
-        & ssh -t -p $Port -i $authKeyPath -o StrictHostKeyChecking=accept-new $destination "nano $remoteScript"
+        & ssh -t -p $($access.Port) -i $authKeyPath -o StrictHostKeyChecking=accept-new $access.Dest "nano $($script:RemoteScript)"
 
-        $ver = Invoke-Capture 'ssh' ($sshBase + @($destination, $verifyCmd))
+        $ver = Invoke-Capture 'ssh' ($accessArgs + @($access.Dest, $verifyCmd))
         $ok = $false
-
         if ($hasher -eq 'none') {
             $sizeText = @($ver.Lines | Where-Object { $_ -match '^\d+$' } | Select-Object -First 1)
-            if ($sizeText -and [int64]$sizeText -eq $expectedBytes) {
-                $ok = $true
-                Write-Ok 'файл на сервере совпал по размеру'
-            }
+            if ($sizeText -and [int64]$sizeText -eq $expectedBytes) { $ok = $true; Write-Ok 'файл совпал по размеру' }
         } else {
             $hashes = @($ver.Lines | ForEach-Object { if ($_ -match '^([0-9a-fA-F]{32,64})') { $Matches[1].ToLowerInvariant() } })
-            if ($hashes.Count -ge 1 -and $hashes[0] -eq $expectHash) {
-                $ok = $true
-                Write-Ok 'файл на сервере совпал с оригиналом'
-            } elseif ($hashes.Count -ge 2 -and $hashes[1] -eq $expectHashTrim) {
-                $ok = $true
-                Write-Ok 'файл на сервере совпал (разница только в переводе строки в конце)'
-            }
+            if ($hashes.Count -ge 1 -and $hashes[0] -eq $expectHash) { $ok = $true; Write-Ok 'файл совпал с оригиналом' }
+            elseif ($hashes.Count -ge 2 -and $hashes[1] -eq $expectHashTrim) { $ok = $true; Write-Ok 'файл совпал (разница только в переводе строки)' }
         }
-
-        if ($ok) {
-            $delivered = $true
-        } else {
-            Write-Note 'файл на сервере не совпал с оригиналом — вставка оборвалась или текст изменился'
+        if ($ok) { $delivered = $true }
+        else {
+            Write-Note 'файл не совпал — вставка оборвалась или текст изменился'
             if ($attempt -lt 3 -and -not (Confirm-Action 'Повторить вставку?' -DefaultYes)) { break }
         }
     }
 
     if (-not $delivered) {
-        Stop-WithError "скрипт не удалось передать на сервер. Текст для копирования оставлен здесь: $localCopy"
+        Stop-WithError "скрипт не удалось передать на сервер. Текст для копирования: $localCopy"
     }
     Remove-Item -LiteralPath $localCopy -Force -ErrorAction SilentlyContinue
 }
 
-# --- 6.4. запуск подготовки ---------------------------------------------------
-# Метка старта + 2>&1: если команда не запустилась или bash ругнулся, это будет
-# видно в выводе, а не превратится в загадочное «код 0 без вывода».
-$prepareCmd = "echo VPS_PREPARE_START; ${sudoPrefix}bash $remoteScript prepare 2>&1"
-$prepareArgs = $sshBase + @($destination, $prepareCmd)
-Write-Cmd "ssh -p $Port $destination `"bash $remoteScript prepare`""
-# Пароль нового пользователя уходит на сервер по stdin — в командной строке его нет
-$prepareOutput = @($NewUserPassword | & ssh @prepareArgs)
-$prepareCode = $LASTEXITCODE
-$prepareText = ($prepareOutput -join "`n")
-if ($prepareCode -ne 0 -or $prepareText -notmatch 'VPS_PREPARE_OK') {
-    Write-Host $prepareText
-    if ($prepareText -notmatch 'VPS_PREPARE_START') {
-        Write-Note 'на сервере не появилась даже метка старта: команда не запустилась'
-        Write-Note "проверь вручную: ssh -p $Port $destination `"bash $remoteScript prepare`""
-    } elseif ($prepareText -notmatch 'ОШИБКА') {
-        Write-Note 'скрипт на сервере запустился, но не дошёл до конца и не сказал, почему'
+# ---------------------------------------------------------------------------
+# 7. Что уже сделано на сервере
+# ---------------------------------------------------------------------------
+
+Write-Step 'Смотрю, что уже сделано'
+
+$surveyRes = Invoke-ServerCmd 'survey'
+$survey = @{}
+foreach ($line in $surveyRes.Lines) {
+    if ($line -match '^([A-Z_]+)=(.*)$') { $survey[$Matches[1]] = $Matches[2].Trim() }
+}
+if ($survey.Count -eq 0) {
+    Write-Host ($surveyRes.Lines -join "`n")
+    Stop-WithError "не удалось получить состояние сервера (код $($surveyRes.Code))"
+}
+
+Write-Info "пользователь $NewUser : существует=$($survey['USER_EXISTS']) sudo=$($survey['USER_IN_SUDO']) ключ=$($survey['USER_HAS_KEY'])"
+Write-Info "sshd              : порты='$($survey['PORTS'])' root=$($survey['PERMITROOTLOGIN']) пароль=$($survey['PASSWORDAUTH']) ключи=$($survey['PUBKEYAUTH']) PAM=$($survey['USEPAM']) drop-in=$($survey['DROPINS'])"
+Write-Info "amneziawg         : установлен=$($survey['AMNEZIA_INSTALLED']) работает=$($survey['AMNEZIA_RUNNING'])"
+
+$needUser = ($survey['USER_EXISTS'] -ne 'yes' -or $survey['USER_IN_SUDO'] -ne 'yes' -or $survey['USER_HAS_KEY'] -ne 'yes')
+$dropins = 0
+[int]::TryParse([string]$survey['DROPINS'], [ref]$dropins) | Out-Null
+$needSsh = ($survey['PORTS'] -ne "$SshPort" -or $survey['PERMITROOTLOGIN'] -ne 'no' -or
+    $survey['PASSWORDAUTH'] -ne 'no' -or $survey['PUBKEYAUTH'] -ne 'yes' -or
+    $survey['USEPAM'] -ne 'yes' -or $dropins -ne 0)
+$needAmnezia = ($survey['AMNEZIA_RUNNING'] -ne 'yes')
+
+if (-not $needUser -and -not $needSsh -and -not $needAmnezia) {
+    Write-Ok 'всё уже сделано — менять нечего'
+} else {
+    if ($needUser) { Write-Info 'нужно: пользователь / sudo / ключ' }
+    if ($needSsh) { Write-Info 'нужно: конфиг sshd (порты и hardening)' }
+    if ($needAmnezia) { Write-Info 'нужно: установить и запустить AmneziaWG' }
+}
+
+# ---------------------------------------------------------------------------
+# 8. Доделываю недостающее
+# ---------------------------------------------------------------------------
+
+if ($needUser) {
+    Write-Step "Настраиваю пользователя $NewUser"
+    $r = Invoke-ServerCmd 'ensure-user'
+    Write-Host ($r.Lines -join "`n")
+    if ($r.Code -ne 0 -or (($r.Lines -join "`n") -notmatch 'VPS_USER_OK')) {
+        Stop-WithError "не удалось настроить пользователя (код $($r.Code))"
     }
-    Stop-WithError "подготовка на сервере не удалась (код $prepareCode)"
 }
-Write-Ok "пользователь $NewUser создан, ключ на месте, порт $SshPort слушается"
-
-# Пароль на сервер уже передан — держать его в памяти незачем
-$NewUserPassword = $null
-
-# ---------------------------------------------------------------------------
-# 7. Проверка входа новым пользователем на новом порту (пока root ещё доступен)
-# ---------------------------------------------------------------------------
-
-Write-Step "Проверяю вход $newDestination на порту $SshPort"
-
-$probeArgs = @('-p', "$SshPort", '-i', $authKeyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
-    '-o', 'StrictHostKeyChecking=accept-new', $newDestination, 'whoami')
-Write-Cmd "ssh -p $SshPort -i `"$authKeyPath`" $newDestination whoami"
-$probe = Invoke-Capture 'ssh' $probeArgs
-$probeCode = $probe.Code
-$probeUser = (($probe.Lines -join '') -replace "`r", '').Trim()
-
-if ($probeCode -ne 0 -or $probeUser -ne $NewUser) {
-    Write-Note "вход не удался (код $probeCode, ответ '$probeUser'). Возвращаю исходный конфиг sshd"
-    $rbArgs = @('-p', "$Port", '-i', $authKeyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
-        '-o', 'StrictHostKeyChecking=accept-new', $destination, "${sudoPrefix}bash $remoteScript rollback")
-    $null = Invoke-Capture 'ssh' $rbArgs
-    Stop-WithError "вход новым пользователем по ключу не работает. Порт $Port остался открыт — проверь authorized_keys и права на ~$NewUser/.ssh"
-}
-Write-Ok "вход работает: сервер ответил '$probeUser'"
-
-# ---------------------------------------------------------------------------
-# 8. Резервная (вторая) сессия и hardening
-# ---------------------------------------------------------------------------
-
-Write-Step 'Открываю резервную SSH-сессию (она переживёт перезапуск sshd)'
 
 $backupReady = $false
-try {
-    $null = Start-BackupSession -Destination $destination -SshPort $Port -KeyFile $authKeyPath
-    $backupReady = $true
-    Write-Ok 'вторая сессия открыта — через неё можно мгновенно откатить конфиг'
-} catch {
-    Write-Note "вторую сессию открыть не удалось ($($_.Exception.Message)). Полагаюсь на сторожевой таймер на сервере"
-}
 
-try {
-    Write-Step 'Включаю hardening sshd и оставляю только новый порт'
+if ($needSsh) {
+    Write-Step 'Привожу sshd к нужному виду: все параметры в основных конфигах, слушает только новый порт'
 
-    $finArgs = @(
-        '-p', "$Port",
-        '-i', $authKeyPath,
-        '-o', 'BatchMode=yes',
-        '-o', 'ConnectTimeout=15',
-        '-o', 'ServerAliveInterval=5',
-        '-o', 'StrictHostKeyChecking=accept-new',
-        $destination,
-        "echo VPS_FINALIZE_START; ${sudoPrefix}WATCHDOG_TIMEOUT=$RollbackTimeout bash $remoteScript finalize 2>&1"
-    )
-    Write-Cmd "ssh -p $Port $destination `"bash $remoteScript finalize`""
-    # С этого момента временный ключ в root не трогаем: он нужен как аварийный вход
-    $script:FinalStage = $true
-    $finOut = @(& ssh @finArgs)
-    $finCode = $LASTEXITCODE
-    $finText = ($finOut -join "`n")
+    $portsNow = @($survey['PORTS'] -split '\s+' | Where-Object { $_ })
+    $oldOpen = $portsNow -contains "$Port"
 
-    if ($finCode -ne 0 -or $finText -notmatch 'VPS_FINALIZE_OK') {
-        Write-Host $finText
-        if ($finText -notmatch 'VPS_FINALIZE_START') {
-            Write-Note 'на сервере не появилась даже метка старта: команда не запустилась'
+    if ($access.Mode -eq 'admin' -and $oldOpen -and $Port -ne $SshPort) {
+        Write-Note "сначала открою порт $SshPort рядом со старым $Port, проверю вход, и только потом закрою старый"
+
+        $r = Invoke-ServerCmd 'bridge'
+        Write-Host ($r.Lines -join "`n")
+        if ($r.Code -ne 0 -or (($r.Lines -join "`n") -notmatch 'VPS_BRIDGE_OK')) {
+            Stop-WithError "не удалось открыть новый порт (код $($r.Code))"
         }
-        # Серверный finalize уже откатился сам, если что-то пошло не так
-        Stop-WithError "hardening не применился (код $finCode). Серверный скрипт вернул прежний конфиг sshd"
+
+        if (-not (Test-KeyLogin -Destination $newDestination -SshPort $SshPort -KeyFile $authKeyPath)) {
+            Write-Note 'вход новым пользователем на новом порту не работает — возвращаю исходный конфиг'
+            $null = Invoke-ServerCmd 'rollback'
+            Stop-WithError "вход $NewUser на порту $SshPort не работает"
+        }
+        Write-Ok "вход $NewUser на порту $SshPort работает"
+
+        try {
+            $null = Start-BackupSession -Destination $destination -SshPort $Port -KeyFile $authKeyPath
+            $backupReady = $true
+            Write-Ok 'вторая (резервная) сессия открыта'
+        } catch {
+            Write-Note "вторую сессию открыть не удалось: $($_.Exception.Message)"
+        }
     }
-    Write-Ok 'sshd перезапущен: PermitRootLogin no, PasswordAuthentication no, PubkeyAuthentication yes, UsePAM yes'
 
-    # -----------------------------------------------------------------------
-    # 9. Главная проверка: вход новым пользователем на новом порту
-    # -----------------------------------------------------------------------
+    $script:FinalStage = $true
+    $r = Invoke-ServerCmd -Command 'final' -EnvPrefix "WATCHDOG_TIMEOUT=$RollbackTimeout"
+    Write-Host ($r.Lines -join "`n")
+    if ($r.Code -ne 0 -or (($r.Lines -join "`n") -notmatch 'VPS_FINAL_OK')) {
+        Stop-WithError "не удалось применить конфиг sshd (код $($r.Code))"
+    }
 
-    Write-Step "Проверяю вход $newDestination на новом порту $SshPort"
+    Write-Step "Проверяю вход $newDestination на порту $SshPort"
+    $finalOk = Test-KeyLogin -Destination $newDestination -SshPort $SshPort -KeyFile $authKeyPath
 
-    $finalArgs = @('-p', "$SshPort", '-i', $authKeyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20',
-        '-o', 'StrictHostKeyChecking=accept-new', $newDestination, 'whoami')
-    Write-Cmd "ssh -p $SshPort -i `"$authKeyPath`" $newDestination whoami"
-    $final = Invoke-Capture 'ssh' $finalArgs
-    $finalCode = $final.Code
-    $finalUser = (($final.Lines -join '') -replace "`r", '').Trim()
-
-    if ($finalCode -ne 0 -or $finalUser -ne $NewUser) {
-        Write-Note "вход на новом порту не удался (код $finalCode, ответ '$finalUser')"
-
+    if (-not $finalOk) {
+        Write-Note 'вход на новом порту не удался'
         if ($backupReady) {
-            Write-Note 'откатываю конфиг через резервную сессию'
-            try {
-                $rb = Invoke-BackupCommand -Command "bash $remoteScript rollback" -TimeoutSec 90
-                Write-Note ($rb.Output.Trim())
-            } catch {
-                Write-Note "резервная сессия не ответила: $($_.Exception.Message)"
-            }
+            try { $null = Invoke-BackupCommand -Command "bash $script:RemoteScript rollback" -TimeoutSec 90 } catch { }
         } else {
-            Write-Note "резервной сессии нет: жду сторожевой таймер ($RollbackTimeout c), он вернёт старый порт"
             Start-Sleep -Seconds ([Math]::Min($RollbackTimeout, 200))
-        }
-
-        if (Test-KeyLogin -Destination $destination -SshPort $Port -KeyFile $authKeyPath) {
-            Write-Note "старый порт $Port снова отвечает по ключу"
-        } else {
-            Write-Note "старый порт $Port пока не отвечает — открой консоль хостера и выполни: bash $remoteScript rollback"
         }
         Stop-WithError "вход по ключу на порту $SshPort не работает. Прежний конфиг sshd возвращён, доступ не потерян"
     }
-    Write-Ok "вход работает: сервер ответил '$finalUser'"
+    Write-Ok "вход работает, старый порт $Port закрыт"
 
-    # -----------------------------------------------------------------------
-    # 10. Подтверждаем успех, чтобы сторожевой таймер не откатил конфиг
-    # -----------------------------------------------------------------------
-
+    # Подтверждаем успех, чтобы сторожевой таймер не откатил конфиг
     $confirmed = $false
     if ($backupReady) {
-        try {
-            $null = Invoke-BackupCommand -Command "bash $remoteScript confirm" -TimeoutSec 60
-            $confirmed = $true
-        } catch {
-            Write-Note "резервная сессия не ответила на confirm: $($_.Exception.Message)"
-        }
+        try { $null = Invoke-BackupCommand -Command "bash $script:RemoteScript confirm" -TimeoutSec 60; $confirmed = $true } catch { }
     }
     if (-not $confirmed) {
-        # Запасной путь: новый пользователь сам ставит отметку успеха
-        $touchResult = Invoke-Capture 'ssh' @(
+        $touch = Invoke-Capture 'ssh' @(
             '-p', "$SshPort", '-i', $authKeyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
             '-o', 'StrictHostKeyChecking=accept-new', $newDestination, 'touch ~/.vps-setup.ok'
         )
-        if ($touchResult.Code -eq 0) { $confirmed = $true }
+        if ($touch.Code -eq 0) { $confirmed = $true }
     }
-    if ($confirmed) {
-        Write-Ok 'успех подтверждён, сторожевой таймер отключён'
-    } else {
-        Write-Note 'не удалось поставить отметку успеха — через сторожевой таймер конфиг откатится; проверь сервер вручную'
-    }
-}
-finally {
-    Stop-BackupSession
+    if ($confirmed) { Write-Ok 'успех подтверждён' }
+    else { Write-Note 'не удалось поставить отметку успеха — через сторожевой таймер конфиг может откатиться' }
 }
 
+if ($backupReady) { Stop-BackupSession }
+
 # ---------------------------------------------------------------------------
-# 11. AmneziaWG
+# 9. AmneziaWG — только если ещё не работает
 # ---------------------------------------------------------------------------
 
-if ($SkipAmnezia) {
+if (-not $needAmnezia) {
+    Write-Step 'AmneziaWG уже установлен и работает — пропускаю'
+} elseif ($SkipAmnezia) {
     Write-Step 'AmneziaWG пропускаю (-SkipAmnezia)'
 } else {
     Write-Step "Ставлю AmneziaWG от имени $NewUser (через sudo)"
@@ -1811,7 +1887,7 @@ if ($SkipAmnezia) {
         if ($LASTEXITCODE -eq 255) {
             Write-Note 'соединение закрылось (код 255) — обычно это перезагрузка, которую предложил установщик. Это нормально'
         } else {
-            Write-Note "установщик завершился с кодом $LASTEXITCODE. Доступ и hardening уже настроены; установщик можно запустить повторно:"
+            Write-Note "установщик завершился с кодом $LASTEXITCODE. Установщик можно запустить повторно:"
             Write-Host "    ssh $Alias" -ForegroundColor DarkGray
             Write-Host "    sudo bash ~/install_amneziawg.sh" -ForegroundColor DarkGray
         }
@@ -1819,6 +1895,8 @@ if ($SkipAmnezia) {
         Write-Ok 'установщик AmneziaWG отработал'
     }
 }
+
+$NewUserPassword = $null
 
 # ---------------------------------------------------------------------------
 # 12. Запись блока в ~/.ssh/config
