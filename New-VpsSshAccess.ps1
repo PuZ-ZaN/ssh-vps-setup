@@ -6,12 +6,16 @@
 .DESCRIPTION
     Скрипт делает всю рутину, которую обычно выполняют руками при аренде сервера:
 
-      1. проверяет, что на месте Windows OpenSSH (ssh, ssh-keygen, scp);
+      1. проверяет, что на месте Windows OpenSSH (ssh, ssh-keygen);
       2. читает параметры из аргументов, файла конфигурации или спрашивает их;
       3. генерирует отдельную пару ключей ed25519 под этот сервер;
       4. открывает первичный доступ: заливает публичный ключ временному
          администратору (по умолчанию root) через пароль, который спрашивает
-         сам ssh — сам скрипт этот пароль не хранит;
+         сам ssh — сам скрипт этот пароль не хранит. Серверный скрипт едет на
+         сервер без scp: по stdin в base64 и сверяется по SHA-256; если на
+         сервере нет base64/openssl или задан -PasteInNano, скрипт открывает
+         nano (пакет nano-full, при отсутствии — nano) и просит вставить текст
+         из буфера обмена, после чего тоже сверяет хеш;
       5. на сервере создаёт нового пользователя, задаёт ему пароль, добавляет
          в группу sudo и кладёт ключ ИМЕННО в его ~/.ssh/authorized_keys;
       6. сначала открывает новый SSH-порт рядом со старым и проверяет, что вход
@@ -56,6 +60,13 @@
     Пароль нового пользователя. Нужен для sudo (вход по паролю после hardening
     выключен). Если не задан — скрипт спросит его дважды, не показывая на экране.
 
+.PARAMETER KeyPassphrase
+    Кодовая фраза приватного ключа, если он зашифрован. Позволяет снять фразу
+    с временной копии без интерактивного ввода — удобно, если в консоли не
+    набираются заглавные буквы или ввод в терминале урезан. Можно задать в
+    конфиге как KeyPassphrase. Учтите: значение из аргумента командной строки
+    на время запуска видно в списке процессов.
+
 .PARAMETER SshPort
     Новый SSH-порт. По умолчанию 2222. Если совпадает с -Port, порт не меняется.
 
@@ -80,6 +91,11 @@
 
 .PARAMETER SkipAmnezia
     Не устанавливать AmneziaWG. Тогда скрипт ограничится доступом и hardening.
+
+.PARAMETER PasteInNano
+    Не передавать серверный скрипт автоматически, а открыть nano и попросить
+    вставить текст из буфера обмена (Ctrl+V). Запасной путь: нужен, если на
+    сервере нет ни base64, ни openssl, либо если хочется вставить руками.
 
 .PARAMETER RollbackTimeout
     Сколько секунд сторожевой таймер ждёт подтверждения успеха, прежде чем
@@ -120,6 +136,10 @@
         Alias           = prod
         NewUser         = deploy
         NewUserPassword = Pr1vatny-Parol-2026
+        # если приватный ключ защищён кодовой фразой — можно задать её здесь,
+        # чтобы скрипт не спрашивал ввод (удобно, когда в консоли не набираются
+        # заглавные буквы). Значение — секрет, держи файл закрытым.
+        KeyPassphrase   = Fraza-Klyucha-2026
         SshPort         = 2222
         SkipAmnezia     = no
         RollbackTimeout = 180
@@ -144,6 +164,7 @@ param(
     [int]    $Port = 0,
     [string] $NewUser,
     [string] $NewUserPassword,
+    [string] $KeyPassphrase,
     [int]    $SshPort = 0,
     [string] $KeyName,
     [switch] $NoPassphrase,
@@ -151,6 +172,7 @@ param(
     [switch] $Regenerate,
     [switch] $Force,
     [switch] $SkipAmnezia,
+    [switch] $PasteInNano,
     [int]    $RollbackTimeout = 180,
     [string] $ConfigPath,
     [string] $SshDir = (Join-Path $env:USERPROFILE '.ssh')
@@ -190,6 +212,8 @@ function Stop-WithError {
     Write-Host "ОШИБКА: $Text" -ForegroundColor Red
     # Не оставляем наш ключ в root, если до hardening дело не дошло
     try { Remove-TempRootKey } catch { }
+    # И не оставляем расшифрованную копию ключа
+    try { Remove-TempAuthKey } catch { }
     exit 1
 }
 
@@ -208,12 +232,19 @@ function Remove-TempRootKey {
     if (-not $publicKey -or -not $keyPath -or -not $destination) { return }
 
     $safe = $publicKey.Replace("'", "'\''")
-    $cmd = "if test -f ~/.ssh/authorized_keys; then grep -vxF '$safe' ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.vpstmp; mv ~/.ssh/authorized_keys.vpstmp ~/.ssh/authorized_keys; chmod 600 ~/.ssh/authorized_keys; fi; echo KEYCLEAN"
-    $null = Invoke-Capture 'ssh' @(
-        '-p', "$Port", '-i', $keyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
+    $cmd = "if [ ! -f ~/.ssh/authorized_keys ]; then echo KEY_NONE; elif ! grep -qxF '$safe' ~/.ssh/authorized_keys; then echo KEY_ABSENT; else grep -vxF '$safe' ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.vpstmp; mv ~/.ssh/authorized_keys.vpstmp ~/.ssh/authorized_keys; chmod 600 ~/.ssh/authorized_keys; echo KEY_REMOVED; fi"
+    $res = Invoke-Capture 'ssh' @(
+        '-p', "$Port", '-i', $authKeyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
         '-o', 'StrictHostKeyChecking=accept-new', $destination, $cmd
     )
-    Write-Info 'временный ключ убран из /root/.ssh/authorized_keys'
+    $txt = ($res.Lines -join ' ')
+    if ($txt -match 'KEY_REMOVED') {
+        Write-Info 'временный ключ убран из /root/.ssh/authorized_keys'
+    } elseif ($txt -match 'KEY_ABSENT|KEY_NONE') {
+        Write-Info 'временного ключа в root уже нет'
+    } else {
+        Write-Note 'не удалось убрать временный ключ из root — убери его вручную'
+    }
 }
 
 function Confirm-Action {
@@ -360,6 +391,93 @@ function Test-KeyLogin {
         '-o', 'StrictHostKeyChecking=accept-new', $Destination, $Probe
     )
     return ($r.Code -eq 0)
+}
+
+function Get-RemoteHash {
+    <# Хеш файла на сервере тем алгоритмом, который там есть (sha256sum/md5sum). #>
+    param([string[]] $SshBase, [string] $Destination, [string] $Hasher, [string] $Path)
+
+    if (-not $Hasher -or $Hasher -eq 'none') { return $null }
+    $r = Invoke-Capture 'ssh' ($SshBase + @($Destination, "$Hasher $Path"))
+    foreach ($line in $r.Lines) {
+        if ($line -match '^([0-9a-fA-F]{32,64})\s') { return $Matches[1].ToLowerInvariant() }
+    }
+    return $null
+}
+
+$script:TempAuthKey = $null
+
+function Initialize-AuthKey {
+    <#
+        Возвращает путь к ключу, которым можно ходить по ssh без интерактивных
+        вопросов. Если ключ защищён кодовой фразой:
+          1) пробуем ssh-agent — фраза спросится один раз при ssh-add;
+          2) если агент недоступен (служба не запускается без админа) — делаем
+             временную копию без фразы. Оригинал не меняется, копия удаляется
+             в конце работы скрипта.
+        Возвращает $null, если ни один способ не сработал.
+    #>
+    param([string] $KeyFile, [string] $Passphrase)
+
+    Write-Note 'ключ защищён кодовой фразой — для автонастройки нужен вход без вопросов'
+
+    # 1) ssh-agent — только если фразу не передали: ssh-add не умеет брать её
+    #    из аргумента и спрашивает в консоли
+    if (-not $Passphrase) {
+        $service = Get-Service -Name 'ssh-agent' -ErrorAction SilentlyContinue
+        if ($service) {
+            if ($service.Status -ne 'Running') {
+                try {
+                    Start-Service -Name 'ssh-agent' -ErrorAction Stop
+                    Write-Info 'служба ssh-agent запущена'
+                } catch {
+                    Write-Info 'ssh-agent запустить не удалось (нужны права администратора)'
+                }
+            }
+            $add = Invoke-Capture 'ssh-add' @($KeyFile)
+            if ($add.Code -eq 0) {
+                Write-Ok 'ключ загружен в ssh-agent — дальше вход пойдёт без вопросов'
+                return $KeyFile
+            }
+        }
+    }
+
+    # 2) временная копия без фразы
+    Write-Note 'делаю временную копию ключа без фразы (оригинал не меняется)'
+    $tmp = Join-Path (Split-Path -Parent $KeyFile) ('.vps-tmp-' + (Split-Path -Leaf $KeyFile))
+    try {
+        Copy-Item -LiteralPath $KeyFile -Destination $tmp -Force -ErrorAction Stop
+    } catch {
+        Write-Note "не удалось скопировать ключ: $($_.Exception.Message)"
+        return $null
+    }
+
+    if ($Passphrase) {
+        Write-Info 'фраза взята из аргумента/конфига — снимаю её с копии без ввода'
+        & ssh-keygen -p -f $tmp -P $Passphrase -N '""' -q
+    } else {
+        Write-Info 'ssh-keygen сейчас спросит кодовую фразу ОДИН раз — только чтобы снять её с копии'
+        & ssh-keygen -p -f $tmp -N '""'
+    }
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tmp)) {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        if ($Passphrase) {
+            Write-Note 'фраза не подошла — проверь KeyPassphrase'
+        } else {
+            Write-Note 'снять фразу с копии не удалось'
+        }
+        return $null
+    }
+    $script:TempAuthKey = $tmp
+    Write-Ok "временная копия без фразы готова: $tmp"
+    return $tmp
+}
+
+function Remove-TempAuthKey {
+    if ($script:TempAuthKey -and (Test-Path -LiteralPath $script:TempAuthKey)) {
+        Remove-Item -LiteralPath $script:TempAuthKey -Force -ErrorAction SilentlyContinue
+    }
+    $script:TempAuthKey = $null
 }
 
 # ---------------------------------------------------------------------------
@@ -644,7 +762,8 @@ set_password() {
     return 0
   fi
   IFS= read -r pw || true
-  # PowerShell отдаёт строку с CRLF — убираем хвостовой CR, иначе пароль станет «pass\r»
+  # PowerShell может добавить BOM и CRLF — снимаем, иначе пароль станет «\xEF\xBB\xBFpass\r»
+  pw="${pw#$'\xEF\xBB\xBF'}"
   pw="${pw%$'\r'}"
   if [ -z "${pw:-}" ]; then
     warn "пароль не передан — оставляю текущий"
@@ -1013,7 +1132,7 @@ Write-Host '=== Новый VPS: доступ, hardening sshd, AmneziaWG ===' -Fo
 
 Write-Step 'Проверяю окружение'
 
-foreach ($exe in @('ssh', 'ssh-keygen', 'scp')) {
+foreach ($exe in @('ssh', 'ssh-keygen')) {
     $found = Get-Command $exe -ErrorAction SilentlyContinue
     if (-not $found) {
         Stop-WithError "не найден $exe. Установи OpenSSH Client: Параметры -> Система -> Дополнительные компоненты -> Добавить -> OpenSSH Client"
@@ -1066,6 +1185,9 @@ if ($SshPort -le 0) {
 }
 if (-not $NewUserPassword) {
     $NewUserPassword = Get-CfgValue -Config $cfg -Names @('newuserpassword', 'password', 'pass')
+}
+if (-not $KeyPassphrase) {
+    $KeyPassphrase = Get-CfgValue -Config $cfg -Names @('keypassphrase', 'keypassword')
 }
 if (-not $PSBoundParameters.ContainsKey('SkipAmnezia')) {
     $v = Get-CfgValue -Config $cfg -Names @('skipamnezia', 'noamnezia')
@@ -1221,13 +1343,22 @@ if ($publicKey -notmatch '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-)') {
 Write-Info 'отпечаток ключа:'
 & ssh-keygen -l -f $pubPath | ForEach-Object { Write-Info "  $_" }
 
+# Каким ключом ходить дальше: самим ключом или его временной копией без фразы
+$authKeyPath = $keyPath
+if ($keyEncrypted) {
+    $authKeyPath = Initialize-AuthKey -KeyFile $keyPath -Passphrase $KeyPassphrase
+    if (-not $authKeyPath) {
+        Stop-WithError 'ключ защищён кодовой фразой и снять её не удалось: пересоздай ключ с -Regenerate -NoPassphrase'
+    }
+}
+
 # ---------------------------------------------------------------------------
 # 5. Первичный доступ временным администратором (ключ для root НЕ нужен навсегда)
 # ---------------------------------------------------------------------------
 
 Write-Step "Открываю первичный доступ: $destination"
 
-$rootKeyReady = Test-KeyLogin -Destination $destination -SshPort $Port -KeyFile $keyPath
+$rootKeyReady = Test-KeyLogin -Destination $destination -SshPort $Port -KeyFile $authKeyPath
 if ($rootKeyReady) {
     Write-Ok 'вход по ключу уже работает — пароль не нужен'
 } elseif ($SkipUpload) {
@@ -1241,10 +1372,10 @@ if ($rootKeyReady) {
     #   printf >>    - ДОПИСЫВАЕМ ключ (одна > затёрла бы чужие ключи)
     #   awk          - выкидываем пустые строки и дубликаты
     #   echo         - маркер успеха, по нему проверяем результат
-    $remoteTemplate = @'
-mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '\\n%s\\n' '{0}' >> ~/.ssh/authorized_keys && awk 'NF && !seen[$0]++' ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.new && mv ~/.ssh/authorized_keys.new ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && echo SSHSETUP_OK
+    $keyUploadTemplate = @'
+mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '\n%s\n' '{0}' >> ~/.ssh/authorized_keys && awk 'NF && !seen[$0]++' ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.new && mv ~/.ssh/authorized_keys.new ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && grep -qxF '{0}' ~/.ssh/authorized_keys && echo SSHSETUP_OK
 '@
-    $remoteCommand = ($remoteTemplate.Trim()) -f $publicKey
+    $keyUploadCommand = ($keyUploadTemplate.Trim()) -f $publicKey
 
     # PubkeyAuthentication=no: на этом, самом первом подключении ключей на сервере ещё нет.
     # Отключаем их совсем, чтобы ssh не перебирал имеющиеся ключи (это грозит ошибкой
@@ -1255,10 +1386,10 @@ mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '\\n%s\\n' '{0}' >> ~/.ssh/authori
         '-o', 'PreferredAuthentications=password,keyboard-interactive',
         '-o', 'StrictHostKeyChecking=accept-new',
         $destination,
-        $remoteCommand
+        $keyUploadCommand
     )
 
-    Write-Cmd "ssh -p $Port -o PubkeyAuthentication=no -o StrictHostKeyChecking=accept-new $destination `"<команда добавления ключа>`""
+    Write-Cmd "ssh -p $Port -o PubkeyAuthentication=no -o StrictHostKeyChecking=accept-new $destination `"$keyUploadCommand`""
     $uploadOutput = & ssh @sshArgs
     $uploadCode = $LASTEXITCODE
 
@@ -1280,11 +1411,23 @@ mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '\\n%s\\n' '{0}' >> ~/.ssh/authori
 
 if (-not $rootKeyReady) { Stop-WithError 'первичный доступ по ключу не подтвердился' }
 
+# Ключ мог записаться, но не приняться (права, битая строка, кодовая фраза).
+# Проверяем сразу — иначе дальше будет каскад «Permission denied» на каждом шаге.
+if (Test-KeyLogin -Destination $destination -SshPort $Port -KeyFile $authKeyPath) {
+    Write-Ok 'вход по ключу подтверждён'
+} else {
+    Write-Note 'ключ на сервере есть, но sshd его не принимает'
+    if ($keyEncrypted) {
+        Stop-WithError 'ключ защищён кодовой фразой, а автонастройке нужен вход без вопросов: пересоздай ключ с -Regenerate -NoPassphrase либо запусти ssh-agent и ssh-add, затем повтори'
+    }
+    Stop-WithError 'sshd не принял ключ: проверь права ~/.ssh (700) и authorized_keys (600), а также PermitRootLogin/AllowUsers на сервере'
+}
+
 # ---------------------------------------------------------------------------
 # 6. Серверный скрипт: подготовка (пользователь, ключ, новый порт рядом со старым)
 # ---------------------------------------------------------------------------
 
-Write-Step "Готовлю нового пользователя $NewUser и открываю порт $SshPort рядом со старым"
+Write-Step 'Готовлю серверный скрипт и передаю его на сервер'
 
 $remoteSource = $RemoteTemplate
 $remoteSource = $remoteSource.Replace('@@NEW_USER@@', $NewUser)
@@ -1292,52 +1435,219 @@ $remoteSource = $remoteSource.Replace('@@SSH_PORT@@', "$SshPort")
 $remoteSource = $remoteSource.Replace('@@OLD_PORT@@', "$Port")
 $remoteSource = $remoteSource.Replace('@@PUBKEY@@', $publicKey.Replace("'", "'\''"))
 
-$tempScript = Join-Path ([System.IO.Path]::GetTempPath()) ("vps-setup-{0}.sh" -f ([Guid]::NewGuid().ToString('N').Substring(0, 8)))
-# UTF-8 без BOM и только LF: BOM или CRLF ломают bash
-[System.IO.File]::WriteAllText($tempScript, ($remoteSource -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))
+# Только LF: CRLF в bash-скрипте превращается в лишний \r в конце каждой строки
+$remoteText = ($remoteSource -replace "`r`n", "`n")
+
+# Страховка от случайно затёртой переменной: в тексте обязан быть серверный скрипт,
+# а не, например, команда заливки ключа (имена переменных в PowerShell
+# регистронезависимы, и такое уже случалось).
+if ($remoteText -notmatch 'cmd_prepare' -or $remoteText -notmatch 'VPS_PREPARE_OK') {
+    Stop-WithError 'внутренняя ошибка: вместо серверного скрипта собран не тот текст'
+}
 
 $remoteDir = if ($User -eq 'root') { '/root' } else { '/tmp' }
 $remoteScript = "$remoteDir/vps-setup.sh"
 $sudoPrefix = if ($User -eq 'root') { '' } else { 'sudo -n ' }
 
-try {
-    $scpArgs = @(
-        '-q',
-        '-P', "$Port",
-        '-i', $keyPath,
-        '-o', 'BatchMode=yes',
-        '-o', 'StrictHostKeyChecking=accept-new',
-        $tempScript,
-        "${destination}:$remoteScript"
-    )
-    Write-Cmd "scp -P $Port <vps-setup.sh> ${destination}:$remoteScript"
-    $scpResult = Invoke-Capture 'scp' $scpArgs
-    if ($scpResult.Code -ne 0) { Stop-WithError 'не удалось залить серверный скрипт (scp)' }
-    Write-Ok 'серверный скрипт залит'
+$sshBase = @(
+    '-p', "$Port",
+    '-i', $authKeyPath,
+    '-o', 'BatchMode=yes',
+    '-o', 'ConnectTimeout=15',
+    '-o', 'StrictHostKeyChecking=accept-new'
+)
 
-    $prepareArgs = @(
-        '-p', "$Port",
-        '-i', $keyPath,
-        '-o', 'BatchMode=yes',
-        '-o', 'ConnectTimeout=15',
-        '-o', 'StrictHostKeyChecking=accept-new',
-        $destination,
-        "${sudoPrefix}bash $remoteScript prepare"
-    )
-    Write-Cmd "ssh -p $Port $destination `"bash $remoteScript prepare`""
-    # Пароль нового пользователя уходит на сервер по stdin — в командной строке его нет
-    $prepareOutput = @($NewUserPassword | & ssh @prepareArgs)
-    $prepareCode = $LASTEXITCODE
-    $prepareText = ($prepareOutput -join "`n")
-    if ($prepareCode -ne 0 -or $prepareText -notmatch 'VPS_PREPARE_OK') {
-        Write-Host $prepareText
-        Stop-WithError "подготовка на сервере не удалась (код $prepareCode)"
+# Хеши: по ним видно, что на сервер уехал ровно тот же файл
+$trimmedText = $remoteText.TrimEnd("`n")
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $localHash = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($remoteText)) | ForEach-Object { $_.ToString('x2') })
+    $localHashTrim = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($trimmedText)) | ForEach-Object { $_.ToString('x2') })
+} finally { $sha.Dispose() }
+$md5 = [System.Security.Cryptography.MD5]::Create()
+try {
+    $localMd5 = -join ($md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($remoteText)) | ForEach-Object { $_.ToString('x2') })
+    $localMd5Trim = -join ($md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($trimmedText)) | ForEach-Object { $_.ToString('x2') })
+} finally { $md5.Dispose() }
+
+# --- 6.1. что сервер умеет ---------------------------------------------------
+# command -v может не найти инструмент, если PATH урезан, поэтому дополнительно
+# смотрим обычные места, где лежит base64.
+$probeCmd = 'for c in base64 openssl sha256sum md5sum; do command -v "$c" >/dev/null 2>&1 && echo "FOUND:$c"; done; { [ -x /usr/bin/base64 ] || [ -x /bin/base64 ]; } && echo "FOUND:base64"; true'
+$probeRes = Invoke-Capture 'ssh' ($sshBase + @($destination, $probeCmd))
+$probeText = ($probeRes.Lines -join ' ')
+
+if ($probeText -notmatch 'FOUND:') {
+    # Пустой ответ — это «не смогли спросить», а не «ничего нет». base64 и
+    # sha256sum есть на любом Debian/Ubuntu/RHEL, поэтому пробуем их.
+    Write-Note "не удалось распознать инструменты на сервере (код $($probeRes.Code)) — пробую base64 и sha256sum"
+    $probeText = 'FOUND:base64 FOUND:sha256sum'
+}
+
+$decoder = if ($probeText -match 'FOUND:base64') { 'base64' } elseif ($probeText -match 'FOUND:openssl') { 'openssl' } else { 'none' }
+$hasher = if ($probeText -match 'FOUND:sha256sum') { 'sha256sum' } elseif ($probeText -match 'FOUND:md5sum') { 'md5sum' } else { 'none' }
+Write-Info "на сервере: декодер=$decoder, хеш=$hasher"
+if ($hasher -eq 'md5sum') {
+    $expectHash = $localMd5
+    $expectHashTrim = $localMd5Trim
+} else {
+    $expectHash = $localHash
+    $expectHashTrim = $localHashTrim
+}
+
+$delivered = $false
+
+# --- 6.2. основной путь: файл едет по stdin в base64, без scp -----------------
+# sed/awk для этого не подходят: они не переносят произвольный текст (кавычки,
+# длина, экранирование), а base64 — это чистый ASCII и точное совпадение байт.
+if (-not $PasteInNano -and $decoder -ne 'none') {
+    $decCmd = if ($decoder -eq 'base64') { 'base64 -d' } else { 'openssl base64 -d' }
+    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remoteText))
+    Write-Info "передаю по stdin через $decoder (base64, $($b64.Length) символов)"
+
+    $uploadArgs = $sshBase + @($destination, "tr -d '\357\273\277\r' | $decCmd > $remoteScript && chmod 700 $remoteScript")
+    Write-Cmd "ssh $destination `"tr -d '\357\273\277\r' | $decCmd > $remoteScript`"   (текст скрипта — на stdin в base64)"
+    $b64 | & ssh @uploadArgs
+    $uploadCode = $LASTEXITCODE
+
+    if ($uploadCode -ne 0) {
+        Write-Note "передача по stdin не удалась (код $uploadCode)"
+    } else {
+        $remoteHash = Get-RemoteHash -SshBase $sshBase -Destination $destination -Hasher $hasher -Path $remoteScript
+        $syntaxRes = Invoke-Capture 'ssh' ($sshBase + @($destination, "bash -n $remoteScript 2>/dev/null && echo SYNTAX_OK || echo SYNTAX_BAD"))
+        $syntaxOk = (($syntaxRes.Lines -join ' ') -match 'SYNTAX_OK')
+
+        if ($hasher -eq 'none') {
+            Write-Note 'на сервере нет sha256sum/md5sum — сверяю только синтаксис'
+            $delivered = $syntaxOk
+            if ($syntaxOk) { Write-Ok 'файл передан, синтаксис bash в порядке' }
+        } elseif ($remoteHash -eq $expectHash) {
+            $delivered = $syntaxOk
+            if ($syntaxOk) {
+                Write-Ok 'файл на сервере совпал с оригиналом'
+            } else {
+                Write-Note 'хеш совпал, но bash -n забраковал файл'
+            }
+        } else {
+            Write-Note "хеш не совпал (на сервере $remoteHash, ожидался $expectHash)"
+        }
     }
-    Write-Ok "пользователь $NewUser создан, ключ на месте, порт $SshPort слушается"
 }
-finally {
-    if (Test-Path -LiteralPath $tempScript) { Remove-Item -LiteralPath $tempScript -Force -ErrorAction SilentlyContinue }
+
+# --- 6.3. запасной путь: nano + вставка из буфера обмена ---------------------
+if (-not $delivered) {
+    if (-not $PasteInNano -and $decoder -eq 'none') {
+        Write-Note 'на сервере нет ни base64, ни openssl — остаётся вставка через nano'
+    }
+
+    $nanoProbe = Invoke-Capture 'ssh' ($sshBase + @($destination, 'command -v nano >/dev/null 2>&1 && echo NANO_OK || echo NANO_MISSING'))
+    if ((($nanoProbe.Lines -join ' ')) -notmatch 'NANO_OK') {
+        Write-Note 'nano на сервере нет — ставлю (пакет nano-full, при его отсутствии — nano)'
+        $installCmd = 'if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get update -qq </dev/null || true; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nano-full </dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nano </dev/null; elif command -v dnf >/dev/null 2>&1; then dnf install -y nano </dev/null; elif command -v yum >/dev/null 2>&1; then yum install -y nano </dev/null; else echo NO_PKG_MANAGER; exit 1; fi'
+        if ($User -eq 'root') { $installRun = $installCmd } else { $installRun = "sudo -n sh -c '$installCmd'" }
+        Write-Cmd "ssh $destination `"apt-get update && apt-get install -y nano-full`"   (или dnf/yum install -y nano)"
+        $installRes = Invoke-Capture 'ssh' ($sshBase + @($destination, $installRun))
+        if ((($installRes.Lines -join ' ')) -match 'NO_PKG_MANAGER' -or $installRes.Code -ne 0) {
+            Stop-WithError 'nano не установлен, и поставить его не удалось (нет apt-get/dnf/yum или нет сети)'
+        }
+        $nanoProbe = Invoke-Capture 'ssh' ($sshBase + @($destination, 'command -v nano >/dev/null 2>&1 && echo NANO_OK || echo NANO_MISSING'))
+        if ((($nanoProbe.Lines -join ' ')) -notmatch 'NANO_OK') { Stop-WithError 'nano установить не удалось' }
+        Write-Ok 'nano установлен'
+    } else {
+        Write-Info 'nano на сервере уже есть'
+    }
+
+    $localCopy = Join-Path ([System.IO.Path]::GetTempPath()) 'vps-setup-paste.sh'
+    [System.IO.File]::WriteAllText($localCopy, $remoteText, (New-Object System.Text.UTF8Encoding($false)))
+
+    $clipOk = $false
+    try { Set-Clipboard -Value $remoteText -ErrorAction Stop; $clipOk = $true } catch { $clipOk = $false }
+    if ($clipOk) {
+        Write-Info 'текст скрипта положен в буфер обмена Windows'
+    } else {
+        Write-Note "буфер обмена недоступен — скопируй текст вручную из файла: $localCopy"
+    }
+
+    # tr убирает CR, который терминал может добавить при вставке; затем сверка хеша
+    if ($hasher -eq 'none') {
+        $expectedBytes = [System.Text.Encoding]::UTF8.GetByteCount($remoteText)
+        $verifyCmd = 'tr -d ''\r'' < {0} > {0}.lf && mv {0}.lf {0} && chmod 700 {0} && bash -n {0} && wc -c < {0}' -f $remoteScript
+    } else {
+        $hashCmd = if ($hasher -eq 'md5sum') { 'md5sum' } else { 'sha256sum' }
+        $verifyCmd = 'tr -d ''\r'' < {0} > {0}.lf && mv {0}.lf {0} && chmod 700 {0} && {1} {0} && printf ''%s'' "$(cat {0})" | {1}' -f $remoteScript, $hashCmd
+    }
+
+    for ($attempt = 1; $attempt -le 3 -and -not $delivered; $attempt++) {
+        Write-Host ''
+        Write-Host ("    --- вставка {0} из 3 ---" -f $attempt) -ForegroundColor Yellow
+        if ($clipOk) {
+            Write-Info 'В nano вставь буфер обмена: Ctrl+V (Windows Terminal), Ctrl+Shift+V или правая кнопка мыши.'
+            Write-Info 'В самом nano Ctrl+V листает вниз — вставку делает терминал, а не nano.'
+        } else {
+            Write-Info "Открой в nano файл $remoteScript и вставь туда текст из: $localCopy"
+        }
+        Write-Info 'Сохранить: Ctrl+O, затем Enter. Выйти: Ctrl+X.'
+        Write-Info 'После выхода скрипт сам сверит контрольную сумму.'
+
+        if (-not $Force) { $null = Read-Host '    Нажми Enter, когда будешь готов вставить' }
+        Write-Cmd "ssh -t $destination `"nano $remoteScript`""
+        & ssh -t -p $Port -i $authKeyPath -o StrictHostKeyChecking=accept-new $destination "nano $remoteScript"
+
+        $ver = Invoke-Capture 'ssh' ($sshBase + @($destination, $verifyCmd))
+        $ok = $false
+
+        if ($hasher -eq 'none') {
+            $sizeText = @($ver.Lines | Where-Object { $_ -match '^\d+$' } | Select-Object -First 1)
+            if ($sizeText -and [int64]$sizeText -eq $expectedBytes) {
+                $ok = $true
+                Write-Ok 'файл на сервере совпал по размеру'
+            }
+        } else {
+            $hashes = @($ver.Lines | ForEach-Object { if ($_ -match '^([0-9a-fA-F]{32,64})') { $Matches[1].ToLowerInvariant() } })
+            if ($hashes.Count -ge 1 -and $hashes[0] -eq $expectHash) {
+                $ok = $true
+                Write-Ok 'файл на сервере совпал с оригиналом'
+            } elseif ($hashes.Count -ge 2 -and $hashes[1] -eq $expectHashTrim) {
+                $ok = $true
+                Write-Ok 'файл на сервере совпал (разница только в переводе строки в конце)'
+            }
+        }
+
+        if ($ok) {
+            $delivered = $true
+        } else {
+            Write-Note 'файл на сервере не совпал с оригиналом — вставка оборвалась или текст изменился'
+            if ($attempt -lt 3 -and -not (Confirm-Action 'Повторить вставку?' -DefaultYes)) { break }
+        }
+    }
+
+    if (-not $delivered) {
+        Stop-WithError "скрипт не удалось передать на сервер. Текст для копирования оставлен здесь: $localCopy"
+    }
+    Remove-Item -LiteralPath $localCopy -Force -ErrorAction SilentlyContinue
 }
+
+# --- 6.4. запуск подготовки ---------------------------------------------------
+# Метка старта + 2>&1: если команда не запустилась или bash ругнулся, это будет
+# видно в выводе, а не превратится в загадочное «код 0 без вывода».
+$prepareCmd = "echo VPS_PREPARE_START; ${sudoPrefix}bash $remoteScript prepare 2>&1"
+$prepareArgs = $sshBase + @($destination, $prepareCmd)
+Write-Cmd "ssh -p $Port $destination `"bash $remoteScript prepare`""
+# Пароль нового пользователя уходит на сервер по stdin — в командной строке его нет
+$prepareOutput = @($NewUserPassword | & ssh @prepareArgs)
+$prepareCode = $LASTEXITCODE
+$prepareText = ($prepareOutput -join "`n")
+if ($prepareCode -ne 0 -or $prepareText -notmatch 'VPS_PREPARE_OK') {
+    Write-Host $prepareText
+    if ($prepareText -notmatch 'VPS_PREPARE_START') {
+        Write-Note 'на сервере не появилась даже метка старта: команда не запустилась'
+        Write-Note "проверь вручную: ssh -p $Port $destination `"bash $remoteScript prepare`""
+    } elseif ($prepareText -notmatch 'ОШИБКА') {
+        Write-Note 'скрипт на сервере запустился, но не дошёл до конца и не сказал, почему'
+    }
+    Stop-WithError "подготовка на сервере не удалась (код $prepareCode)"
+}
+Write-Ok "пользователь $NewUser создан, ключ на месте, порт $SshPort слушается"
 
 # Пароль на сервер уже передан — держать его в памяти незачем
 $NewUserPassword = $null
@@ -1348,16 +1658,16 @@ $NewUserPassword = $null
 
 Write-Step "Проверяю вход $newDestination на порту $SshPort"
 
-$probeArgs = @('-p', "$SshPort", '-i', $keyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
+$probeArgs = @('-p', "$SshPort", '-i', $authKeyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
     '-o', 'StrictHostKeyChecking=accept-new', $newDestination, 'whoami')
-Write-Cmd "ssh -p $SshPort -i <ключ> $newDestination whoami"
+Write-Cmd "ssh -p $SshPort -i `"$authKeyPath`" $newDestination whoami"
 $probe = Invoke-Capture 'ssh' $probeArgs
 $probeCode = $probe.Code
 $probeUser = (($probe.Lines -join '') -replace "`r", '').Trim()
 
 if ($probeCode -ne 0 -or $probeUser -ne $NewUser) {
     Write-Note "вход не удался (код $probeCode, ответ '$probeUser'). Возвращаю исходный конфиг sshd"
-    $rbArgs = @('-p', "$Port", '-i', $keyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
+    $rbArgs = @('-p', "$Port", '-i', $authKeyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
         '-o', 'StrictHostKeyChecking=accept-new', $destination, "${sudoPrefix}bash $remoteScript rollback")
     $null = Invoke-Capture 'ssh' $rbArgs
     Stop-WithError "вход новым пользователем по ключу не работает. Порт $Port остался открыт — проверь authorized_keys и права на ~$NewUser/.ssh"
@@ -1372,7 +1682,7 @@ Write-Step 'Открываю резервную SSH-сессию (она пер�
 
 $backupReady = $false
 try {
-    $null = Start-BackupSession -Destination $destination -SshPort $Port -KeyFile $keyPath
+    $null = Start-BackupSession -Destination $destination -SshPort $Port -KeyFile $authKeyPath
     $backupReady = $true
     Write-Ok 'вторая сессия открыта — через неё можно мгновенно откатить конфиг'
 } catch {
@@ -1384,13 +1694,13 @@ try {
 
     $finArgs = @(
         '-p', "$Port",
-        '-i', $keyPath,
+        '-i', $authKeyPath,
         '-o', 'BatchMode=yes',
         '-o', 'ConnectTimeout=15',
         '-o', 'ServerAliveInterval=5',
         '-o', 'StrictHostKeyChecking=accept-new',
         $destination,
-        "${sudoPrefix}WATCHDOG_TIMEOUT=$RollbackTimeout bash $remoteScript finalize"
+        "echo VPS_FINALIZE_START; ${sudoPrefix}WATCHDOG_TIMEOUT=$RollbackTimeout bash $remoteScript finalize 2>&1"
     )
     Write-Cmd "ssh -p $Port $destination `"bash $remoteScript finalize`""
     # С этого момента временный ключ в root не трогаем: он нужен как аварийный вход
@@ -1401,6 +1711,9 @@ try {
 
     if ($finCode -ne 0 -or $finText -notmatch 'VPS_FINALIZE_OK') {
         Write-Host $finText
+        if ($finText -notmatch 'VPS_FINALIZE_START') {
+            Write-Note 'на сервере не появилась даже метка старта: команда не запустилась'
+        }
         # Серверный finalize уже откатился сам, если что-то пошло не так
         Stop-WithError "hardening не применился (код $finCode). Серверный скрипт вернул прежний конфиг sshd"
     }
@@ -1412,9 +1725,9 @@ try {
 
     Write-Step "Проверяю вход $newDestination на новом порту $SshPort"
 
-    $finalArgs = @('-p', "$SshPort", '-i', $keyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20',
+    $finalArgs = @('-p', "$SshPort", '-i', $authKeyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20',
         '-o', 'StrictHostKeyChecking=accept-new', $newDestination, 'whoami')
-    Write-Cmd "ssh -p $SshPort -i <ключ> $newDestination whoami"
+    Write-Cmd "ssh -p $SshPort -i `"$authKeyPath`" $newDestination whoami"
     $final = Invoke-Capture 'ssh' $finalArgs
     $finalCode = $final.Code
     $finalUser = (($final.Lines -join '') -replace "`r", '').Trim()
@@ -1435,7 +1748,7 @@ try {
             Start-Sleep -Seconds ([Math]::Min($RollbackTimeout, 200))
         }
 
-        if (Test-KeyLogin -Destination $destination -SshPort $Port -KeyFile $keyPath) {
+        if (Test-KeyLogin -Destination $destination -SshPort $Port -KeyFile $authKeyPath) {
             Write-Note "старый порт $Port снова отвечает по ключу"
         } else {
             Write-Note "старый порт $Port пока не отвечает — открой консоль хостера и выполни: bash $remoteScript rollback"
@@ -1460,7 +1773,7 @@ try {
     if (-not $confirmed) {
         # Запасной путь: новый пользователь сам ставит отметку успеха
         $touchResult = Invoke-Capture 'ssh' @(
-            '-p', "$SshPort", '-i', $keyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
+            '-p', "$SshPort", '-i', $authKeyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
             '-o', 'StrictHostKeyChecking=accept-new', $newDestination, 'touch ~/.vps-setup.ok'
         )
         if ($touchResult.Code -eq 0) { $confirmed = $true }
@@ -1493,7 +1806,7 @@ if ($SkipAmnezia) {
     $amneziaCmd = "cd ~ && $dl && chmod +x install_amneziawg.sh && sudo bash ./install_amneziawg.sh"
 
     Write-Cmd "ssh $Alias `"$amneziaCmd`""
-    & ssh -t -p $SshPort -i $keyPath -o StrictHostKeyChecking=accept-new $newDestination $amneziaCmd
+    & ssh -t -p $SshPort -i $authKeyPath -o StrictHostKeyChecking=accept-new $newDestination $amneziaCmd
     if ($LASTEXITCODE -ne 0) {
         if ($LASTEXITCODE -eq 255) {
             Write-Note 'соединение закрылось (код 255) — обычно это перезагрузка, которую предложил установщик. Это нормально'
@@ -1610,3 +1923,6 @@ if (-not $SkipAmnezia) {
     Write-Host "    ssh $Alias `"sudo bash /root/awg/manage_amneziawg.sh`"" -ForegroundColor DarkGray
     Write-Host ''
 }
+
+# Расшифрованная копия ключа (если делали) больше не нужна
+Remove-TempAuthKey
